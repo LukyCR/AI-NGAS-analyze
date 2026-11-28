@@ -235,9 +235,9 @@ Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
 """
 
     models_to_try = [
-        ("gemini-3.8-flash", {"thinkingConfig": {"thinkingLevel": "LOW"}}),
-        ("gemini-3.8-flash", {"thinkingConfig": {"thinkingLevel": "LOW"}}),
         ("gemini-3.5-flash-lite", None),
+        ("gemini-3.5-flash-lite", None),
+        
     ]
 
     last_error = "Neznámá chyba"
