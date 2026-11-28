@@ -2,7 +2,7 @@ name: NGAS AI Dashboard Deploy
 
 on:
   schedule:
-    - cron: "*/15 * * * 1-5" # Každých 15 minut (Po–Pá)
+    - cron: "*/30 * * * 1-5" # Každých 30 minut (Po–Pá)
   workflow_dispatch:          # Ruční spuštění kdykoliv na kliknutí
 
 permissions:
