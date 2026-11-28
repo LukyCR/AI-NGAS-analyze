@@ -1,0 +1,40 @@
+name: NGAS AI Dashboard Deploy
+
+on:
+  schedule:
+    - cron: "*/15 * * * 1-5" # Každých 15 minut (Po–Pá)
+  workflow_dispatch:          # Ruční spuštění kdykoliv na kliknutí
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Instalace knihoven
+        run: pip install yfinance pandas google-genai
+      - name: Spuštění AI analýzy
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python analyze.py
+      - name: Nahrání webu pro GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./dist
+      - name: Publikace na GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
