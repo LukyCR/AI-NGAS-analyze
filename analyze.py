@@ -6,8 +6,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import requests
 import yfinance as yf
-from google import genai
 from tvDatafeed import Interval, TvDatafeed
 
 
@@ -233,23 +233,39 @@ Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
 {format_candles_for_prompt(h1['candles'])}
 """
 
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-3.8-flash:generateContent?key={api_key}"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+    }
+
     try:
-        print("Volám Gemini AI...", flush=True)
-        signal.signal(signal.SIGALRM, _timeout_handler)
-        signal.alarm(60)
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=prompt,
-        )
-        signal.alarm(0)
-        print("Gemini AI OK.", flush=True)
-        safe_text = html.escape(response.text.strip())
+        print("Volám Gemini REST API (gemini-3.8-flash)...", flush=True)
+        resp = requests.post(url, json=payload, timeout=25)
+        print(f"Gemini HTTP status: {resp.status_code}", flush=True)
+
+        if resp.status_code != 200:
+            err_msg = resp.text[:300]
+            print(f"Gemini chyba: {err_msg}", flush=True)
+            return f"AI chyba (HTTP {resp.status_code}): {html.escape(err_msg)}"
+
+        data = resp.json()
+        candidates = data.get("candidates", [])
+        if not candidates:
+            return "AI nevrátila žádnou odpověď."
+
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        if not text:
+            return "AI vrátila prázdný text."
+
+        safe_text = html.escape(text)
         safe_text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe_text)
         return safe_text.replace("\n", "<br>")
     except Exception as e:
-        signal.alarm(0)
-        print(f"Gemini AI chyba/timeout: {e}", flush=True)
+        print(f"Gemini AI výjimka: {e}", flush=True)
         return f"AI komentář se nepodařilo načíst ({html.escape(str(e))})."
 
 
