@@ -38,3 +38,7 @@ jobs:
       - name: Publikace na GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        - name: Instalace knihoven
+        run: |
+          pip install yfinance pandas google-genai
+          pip install --upgrade --no-cache-dir git+https://github.com/rongardF/tvdatafeed.git
