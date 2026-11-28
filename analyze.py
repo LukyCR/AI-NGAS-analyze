@@ -1,12 +1,14 @@
 import html
 import os
 import re
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import yfinance as yf
 from google import genai
+from tvDatafeed import Interval, TvDatafeed
 
 
 def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -23,6 +25,39 @@ def format_prague_time(ts) -> str:
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
     return ts.tz_convert("Europe/Prague").strftime("%d.%m. %H:%M")
+
+
+def fetch_candles(tv: TvDatafeed | None, tv_interval: Interval, yf_interval: str, yf_period: str):
+    """Primárně stahuje FX:NGAS z TradingView, při výpadku použije záložní Yahoo NG=F."""
+    if tv is not None:
+        for attempt in range(3):
+            try:
+                df = tv.get_hist(
+                    symbol="NGAS",
+                    exchange="FX",
+                    interval=tv_interval,
+                    n_bars=120,
+                )
+                if df is not None and len(df) >= 55:
+                    df = df.rename(
+                        columns={
+                            "open": "Open",
+                            "high": "High",
+                            "low": "Low",
+                            "close": "Close",
+                            "volume": "Volume",
+                        }
+                    )
+                    return df, "TradingView (FX:NGAS)"
+            except Exception as e:
+                print(f"TradingView pokus {attempt + 1} selhal: {e}")
+            time.sleep(2)
+
+    # Záložní zdroj (fallback)
+    df = yf.download("NG=F", period=yf_period, interval=yf_interval, progress=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df, "Yahoo Finance (NG=F – záloha)"
 
 
 def detect_pattern(last, prev) -> str:
@@ -47,13 +82,16 @@ def detect_pattern(last, prev) -> str:
     return "Standardní býčí svíčka" if curr_bull else "Standardní medvědí svíčka"
 
 
-def analyze_timeframe(interval: str, period: str, label: str) -> dict:
-    df = yf.download("NG=F", period=period, interval=interval, progress=False)
-    if df.empty or len(df) < 55:
-        return {"label": label, "error": "Data momentálně nejsou dostupná.", "candles": []}
-
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
+def analyze_timeframe(
+    tv: TvDatafeed | None,
+    tv_interval: Interval,
+    yf_interval: str,
+    yf_period: str,
+    label: str,
+) -> dict:
+    df, source = fetch_candles(tv, tv_interval, yf_interval, yf_period)
+    if df is None or df.empty or len(df) < 55:
+        return {"label": label, "error": "Data momentálně nejsou dostupná.", "candles": [], "source": source}
 
     df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
     df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
@@ -64,7 +102,7 @@ def analyze_timeframe(interval: str, period: str, label: str) -> dict:
     df["MACD"] = ema12 - ema26
     df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
 
-    # Posledních 10 plně uzavřených svíček (-1 se ještě tvoří)
+    # Posledních 10 plně uzavřených svíček (-1 se aktuálně tvoří)
     last_10 = df.iloc[-11:-1]
     last = df.iloc[-2]
     prev = df.iloc[-3]
@@ -132,6 +170,7 @@ def analyze_timeframe(interval: str, period: str, label: str) -> dict:
 
     return {
         "label": label,
+        "source": source,
         "error": None,
         "candle_time": format_prague_time(last.name),
         "price": f"{price:.3f}",
@@ -151,12 +190,10 @@ def analyze_timeframe(interval: str, period: str, label: str) -> dict:
 
 
 def format_candles_for_prompt(candles: list) -> str:
-    lines = []
-    for c in candles:
-        lines.append(
-            f"{c['time']} | O:{c['open']} H:{c['high']} L:{c['low']} C:{c['close']} | RSI:{c['rsi']} ({c['type']})"
-        )
-    return "\n".join(lines)
+    return "\n".join(
+        f"{c['time']} | O:{c['open']} H:{c['high']} L:{c['low']} C:{c['close']} | RSI:{c['rsi']} ({c['type']})"
+        for c in candles
+    )
 
 
 def get_ai_commentary(m15: dict, h1: dict) -> str:
@@ -167,7 +204,7 @@ def get_ai_commentary(m15: dict, h1: dict) -> str:
     if m15.get("error") or h1.get("error"):
         return "AI komentář nebyl vygenerován, protože chybí aktuální tržní data."
 
-    prompt = f"""Jsi zkušený intradenní technický analytik amerického zemního plynu (NGAS / Henry Hub).
+    prompt = f"""Jsi zkušený intradenní technický analytik amerického zemního plynu (NGAS / FX:NGAS).
 Analyzuj níže uvedených 10 posledních uzavřených svíček pro 15M i 1H timeframe a napiš stručný, věcný komentář v češtině (max 5–6 vět).
 
 Zaměř se na:
@@ -175,13 +212,13 @@ Zaměř se na:
 2. Soulad nebo rozpor mezi 15M a 1H.
 3. Nejpravděpodobnější další scénář (kam cena směřuje, jaká hladina to potvrdí a kde je invalidace).
 
---- 15M SOUHRN ---
+--- 15M SOUHRN ({m15['source']}) ---
 Cena: {m15['price']} | EMA20: {m15['ema20']} | EMA50: {m15['ema50']} | RSI: {m15['rsi']} | MACD: {m15['macd']}
 Support: {m15['support']} | Rezistence: {m15['resistance']} | Poslední formace: {m15['pattern']}
 Posledních 10 uzavřených 15M svíček (od nejstarší po nejnovější):
 {format_candles_for_prompt(m15['candles'])}
 
---- 1H SOUHRN ---
+--- 1H SOUHRN ({h1['source']}) ---
 Cena: {h1['price']} | EMA20: {h1['ema20']} | EMA50: {h1['ema50']} | RSI: {h1['rsi']} | MACD: {h1['macd']}
 Support: {h1['support']} | Rezistence: {h1['resistance']} | Poslední formace: {h1['pattern']}
 Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
@@ -195,7 +232,6 @@ Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
             contents=prompt,
         )
         safe_text = html.escape(response.text.strip())
-        # Převod základního Markdown tučného písma (**text**) na HTML <strong>
         safe_text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe_text)
         return safe_text.replace("\n", "<br>")
     except Exception as e:
@@ -209,7 +245,10 @@ def render_card(data: dict) -> str:
     return f"""
     <div class="card" style="border-top: 4px solid {data['color']};">
       <div class="card-header">
-        <h2>{data['label']}</h2>
+        <div>
+          <h2>{data['label']}</h2>
+          <div class="source">Zdroj: {data['source']}</div>
+        </div>
         <span class="time">Svíčka: {data['candle_time']}</span>
       </div>
       <div class="badge" style="background: {data['color']}22; color: {data['color']}; border: 1px solid {data['color']};">
@@ -234,7 +273,6 @@ def render_candles_table(data: dict) -> str:
         return ""
 
     rows = []
-    # Zobrazit od nejnovější svíčky nahoře
     for c in reversed(data["candles"]):
         cls = "bull" if c["is_bull"] else "bear"
         icon = "🟩" if c["is_bull"] else "🟥"
@@ -276,8 +314,14 @@ def render_candles_table(data: dict) -> str:
 
 
 def build_html():
-    m15 = analyze_timeframe("15m", "5d", "15M Timeframe (Intradenní)")
-    h1 = analyze_timeframe("1h", "1mo", "1H Timeframe (Hlavní směr)")
+    try:
+        tv = TvDatafeed()
+    except Exception as e:
+        print(f"Nepodařilo se inicializovat TvDatafeed: {e}")
+        tv = None
+
+    m15 = analyze_timeframe(tv, Interval.in_15_minute, "15m", "5d", "15M Timeframe (Intradenní)")
+    h1 = analyze_timeframe(tv, Interval.in_1_hour, "1h", "1mo", "1H Timeframe (Hlavní směr)")
     ai_comment = get_ai_commentary(m15, h1)
 
     if m15.get("direction") == "UP" and h1.get("direction") == "UP":
@@ -298,7 +342,7 @@ def build_html():
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="refresh" content="300" />
-  <title>NGAS AI Robot – Technická analýza (15m & 1H)</title>
+  <title>NGAS AI Robot – FX:NGAS (15m & 1H)</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }}
     .container {{ max-width: 1180px; margin: 0 auto; }}
@@ -312,8 +356,9 @@ def build_html():
     .ai-box p {{ margin: 0; line-height: 1.65; color: #e2e8f0; }}
     .cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; margin-bottom: 24px; }}
     .card {{ background: #1e293b; border-radius: 12px; padding: 20px; box-shadow: 0 4px 15px rgba(0,0,0,0.3); }}
-    .card-header {{ display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }}
+    .card-header {{ display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px; }}
     .card-header h2 {{ margin: 0; font-size: 1.2rem; }}
+    .source {{ font-size: 0.78rem; color: #38bdf8; margin-top: 3px; }}
     .time {{ font-size: 0.85rem; color: #94a3b8; }}
     .badge {{ display: inline-block; padding: 6px 12px; border-radius: 6px; font-weight: 700; font-size: 0.9rem; margin-bottom: 12px; }}
     .outlook {{ color: #cbd5e1; line-height: 1.5; margin-top: 0; }}
@@ -335,7 +380,7 @@ def build_html():
 <body>
   <div class="container">
     <header>
-      <h1>🔥 NGAS AI Robot – Technická analýza</h1>
+      <h1>🔥 NGAS AI Robot – FX:NGAS</h1>
       <div class="updated">Poslední aktualizace: {now_str} (auto-refresh 5 min)</div>
     </header>
 
@@ -357,7 +402,7 @@ def build_html():
         <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>
         {{
           "autosize": true,
-          "symbol": "OANDA:NATGASUSD",
+          "symbol": "FX:NGAS",
           "interval": "15",
           "timezone": "Europe/Prague",
           "theme": "dark",
