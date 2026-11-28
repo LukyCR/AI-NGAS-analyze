@@ -237,7 +237,7 @@ Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
         "https://generativelanguage.googleapis.com/v1beta/models/"
         f"gemini-3.8-flash:generateContent?key={api_key}"
     )
-payload = {
+    payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "thinkingConfig": {
@@ -249,6 +249,7 @@ payload = {
     try:
         print("Volám Gemini REST API (gemini-3.8-flash, LOW thinking)...", flush=True)
         resp = requests.post(url, json=payload, timeout=(10, 90))
+        print(f"Gemini HTTP status: {resp.status_code}", flush=True)
 
         if resp.status_code != 200:
             err_msg = resp.text[:300]
