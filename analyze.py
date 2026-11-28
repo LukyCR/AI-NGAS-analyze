@@ -1,7 +1,6 @@
 import html
 import os
 import re
-import time
 import signal
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -10,6 +9,10 @@ import pandas as pd
 import yfinance as yf
 from google import genai
 from tvDatafeed import Interval, TvDatafeed
+
+
+def _timeout_handler(signum, frame):
+    raise TimeoutError("Vypršel časový limit připojení.")
 
 
 def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -28,24 +31,20 @@ def format_prague_time(ts) -> str:
     return ts.tz_convert("Europe/Prague").strftime("%d.%m. %H:%M")
 
 
-def _timeout_handler(signum, frame):
-    raise TimeoutError("TradingView neodpověděl v časovém limitu.")
-
-
 def fetch_candles(tv: TvDatafeed | None, tv_interval: Interval, yf_interval: str, yf_period: str):
     """Primárně stahuje FX:NGAS z TradingView (max 10s), při záseku přepne na Yahoo NG=F."""
     if tv is not None:
         try:
             print(f"Stahuji TradingView FX:NGAS ({yf_interval})...", flush=True)
             signal.signal(signal.SIGALRM, _timeout_handler)
-            signal.alarm(10)  # Tvrdý limit 10 sekund
+            signal.alarm(10)
             df = tv.get_hist(
                 symbol="NGAS",
                 exchange="FX",
                 interval=tv_interval,
                 n_bars=120,
             )
-            signal.alarm(0)  # Zrušení časovače při úspěchu
+            signal.alarm(0)
             if df is not None and len(df) >= 55:
                 df = df.rename(
                     columns={
@@ -62,7 +61,6 @@ def fetch_candles(tv: TvDatafeed | None, tv_interval: Interval, yf_interval: str
             signal.alarm(0)
             print(f"TradingView selhal/vypršel limit: {e}", flush=True)
 
-    # Záložní zdroj (fallback)
     print(f"Přepínám na záložní Yahoo Finance NG=F ({yf_interval})...", flush=True)
     df = yf.download("NG=F", period=yf_period, interval=yf_interval, progress=False)
     if isinstance(df.columns, pd.MultiIndex):
@@ -236,15 +234,22 @@ Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
 """
 
     try:
+        print("Volám Gemini AI...", flush=True)
+        signal.signal(signal.SIGALRM, _timeout_handler)
+        signal.alarm(30)
         client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
             model="gemini-3.8-flash",
             contents=prompt,
         )
+        signal.alarm(0)
+        print("Gemini AI OK.", flush=True)
         safe_text = html.escape(response.text.strip())
         safe_text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe_text)
         return safe_text.replace("\n", "<br>")
     except Exception as e:
+        signal.alarm(0)
+        print(f"Gemini AI chyba/timeout: {e}", flush=True)
         return f"AI komentář se nepodařilo načíst ({html.escape(str(e))})."
 
 
@@ -327,7 +332,7 @@ def build_html():
     try:
         tv = TvDatafeed()
     except Exception as e:
-        print(f"Nepodařilo se inicializovat TvDatafeed: {e}")
+        print(f"Nepodařilo se inicializovat TvDatafeed: {e}", flush=True)
         tv = None
 
     m15 = analyze_timeframe(tv, Interval.in_15_minute, "15m", "5d", "15M Timeframe (Intradenní)")
@@ -442,3 +447,5 @@ def build_html():
 
 if __name__ == "__main__":
     build_html()
+    print("HTML uloženo, ukončuji.", flush=True)
+    os._exit(0)
