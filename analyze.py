@@ -2,6 +2,7 @@ import html
 import os
 import re
 import signal
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -233,45 +234,47 @@ Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
 {format_candles_for_prompt(h1['candles'])}
 """
 
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-3.8-flash:generateContent?key={api_key}"
-    )
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "thinkingConfig": {
-                "thinkingLevel": "LOW"
-            }
-        },
-    }
+    models_to_try = [
+        ("gemini-3.8-flash", {"thinkingConfig": {"thinkingLevel": "LOW"}}),
+        ("gemini-3.8-flash", {"thinkingConfig": {"thinkingLevel": "LOW"}}),
+        ("gemini-3.5-flash-lite", None),
+    ]
 
-    try:
-        print("Volám Gemini REST API (gemini-3.8-flash, LOW thinking)...", flush=True)
-        resp = requests.post(url, json=payload, timeout=(10, 90))
-        print(f"Gemini HTTP status: {resp.status_code}", flush=True)
+    last_error = "Neznámá chyba"
+    for attempt, (model_name, gen_config) in enumerate(models_to_try, start=1):
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={api_key}"
+        )
+        payload = {"contents": [{"parts": [{"text": prompt}]}]}
+        if gen_config:
+            payload["generationConfig"] = gen_config
 
-        if resp.status_code != 200:
-            err_msg = resp.text[:300]
-            print(f"Gemini chyba: {err_msg}", flush=True)
-            return f"AI chyba (HTTP {resp.status_code}): {html.escape(err_msg)}"
+        try:
+            print(f"Pokus {attempt}: Volám {model_name}...", flush=True)
+            resp = requests.post(url, json=payload, timeout=(10, 60))
+            print(f"HTTP status ({model_name}): {resp.status_code}", flush=True)
 
-        data = resp.json()
-        candidates = data.get("candidates", [])
-        if not candidates:
-            return "AI nevrátila žádnou odpověď."
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                    if text:
+                        safe_text = html.escape(text)
+                        safe_text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe_text)
+                        return safe_text.replace("\n", "<br>")
 
-        parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-        if not text:
-            return "AI vrátila prázdný text."
+            last_error = f"HTTP {resp.status_code} ({model_name}): {resp.text[:200]}"
+            print(f"Gemini chyba: {last_error}", flush=True)
+        except Exception as e:
+            last_error = f"{model_name}: {e}"
+            print(f"Gemini AI výjimka: {last_error}", flush=True)
 
-        safe_text = html.escape(text)
-        safe_text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe_text)
-        return safe_text.replace("\n", "<br>")
-    except Exception as e:
-        print(f"Gemini AI výjimka: {e}", flush=True)
-        return f"AI komentář se nepodařilo načíst ({html.escape(str(e))})."
+        time.sleep(4)
+
+    return f"AI komentář je dočasně nedostupný (přetížení serveru): {html.escape(last_error)}"
 
 
 def render_card(data: dict) -> str:
