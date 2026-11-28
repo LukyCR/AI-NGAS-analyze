@@ -2,6 +2,7 @@ import html
 import os
 import re
 import time
+import signal
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -27,33 +28,42 @@ def format_prague_time(ts) -> str:
     return ts.tz_convert("Europe/Prague").strftime("%d.%m. %H:%M")
 
 
+def _timeout_handler(signum, frame):
+    raise TimeoutError("TradingView neodpověděl v časovém limitu.")
+
+
 def fetch_candles(tv: TvDatafeed | None, tv_interval: Interval, yf_interval: str, yf_period: str):
-    """Primárně stahuje FX:NGAS z TradingView, při výpadku použije záložní Yahoo NG=F."""
+    """Primárně stahuje FX:NGAS z TradingView (max 10s), při záseku přepne na Yahoo NG=F."""
     if tv is not None:
-        for attempt in range(3):
-            try:
-                df = tv.get_hist(
-                    symbol="NGAS",
-                    exchange="FX",
-                    interval=tv_interval,
-                    n_bars=120,
+        try:
+            print(f"Stahuji TradingView FX:NGAS ({yf_interval})...", flush=True)
+            signal.signal(signal.SIGALRM, _timeout_handler)
+            signal.alarm(10)  # Tvrdý limit 10 sekund
+            df = tv.get_hist(
+                symbol="NGAS",
+                exchange="FX",
+                interval=tv_interval,
+                n_bars=120,
+            )
+            signal.alarm(0)  # Zrušení časovače při úspěchu
+            if df is not None and len(df) >= 55:
+                df = df.rename(
+                    columns={
+                        "open": "Open",
+                        "high": "High",
+                        "low": "Low",
+                        "close": "Close",
+                        "volume": "Volume",
+                    }
                 )
-                if df is not None and len(df) >= 55:
-                    df = df.rename(
-                        columns={
-                            "open": "Open",
-                            "high": "High",
-                            "low": "Low",
-                            "close": "Close",
-                            "volume": "Volume",
-                        }
-                    )
-                    return df, "TradingView (FX:NGAS)"
-            except Exception as e:
-                print(f"TradingView pokus {attempt + 1} selhal: {e}")
-            time.sleep(2)
+                print("TradingView OK.", flush=True)
+                return df, "TradingView (FX:NGAS)"
+        except Exception as e:
+            signal.alarm(0)
+            print(f"TradingView selhal/vypršel limit: {e}", flush=True)
 
     # Záložní zdroj (fallback)
+    print(f"Přepínám na záložní Yahoo Finance NG=F ({yf_interval})...", flush=True)
     df = yf.download("NG=F", period=yf_period, interval=yf_interval, progress=False)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
