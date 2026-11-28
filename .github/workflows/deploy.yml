@@ -23,14 +23,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Instalace knihoven
+
+      - name: Načtení knihoven z cache
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: ngas-venv-py311-v1
+
+      - name: Instalace knihoven (jen při prvním spuštění)
+        if: steps.cache-venv.outputs.cache-hit != 'true'
         run: |
-          pip install yfinance pandas google-genai
-          pip install --upgrade --no-cache-dir git+https://github.com/rongardF/tvdatafeed.git
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install yfinance pandas requests
+          .venv/bin/pip install --no-cache-dir git+https://github.com/rongardF/tvdatafeed.git
+
       - name: Spuštění AI analýzy
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python analyze.py
+        run: .venv/bin/python analyze.py
+
       - name: Nahrání webu pro GitHub Pages
         uses: actions/upload-pages-artifact@v5
         with:
