@@ -236,7 +236,7 @@ Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
     try:
         print("Volám Gemini AI...", flush=True)
         signal.signal(signal.SIGALRM, _timeout_handler)
-        signal.alarm(30)
+        signal.alarm(60)
         client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
             model="gemini-3.8-flash",
