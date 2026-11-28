@@ -157,17 +157,17 @@ def analyze_timeframe(
     score += 1 if price > ema20 else -1
     score += 1 if ema20 > ema50 else -1
     score += 1 if macd > macd_sig else -1
-    if 55 < rsi < 70:
+    if 55 < rsi < 80:
         score += 1
-    elif 30 < rsi < 45:
+    elif 20 < rsi < 45:
         score -= 1
 
-    if rsi >= 72:
+    if rsi >= 80:
         bias = "PŘEKOUPENO – Riziko korekce dolů"
         color = "#f59e0b"
         outlook = f"Cena je natažená (RSI {rsi:.1f}). Sleduj rezistenci {resistance:.3f} pro možné odmítnutí."
         direction = "NEUTRAL"
-    elif rsi <= 28:
+    elif rsi <= 20:
         bias = "PŘEPRODÁNO – Riziko odrazu nahoru"
         color = "#f59e0b"
         outlook = f"Cena je přeprodaná (RSI {rsi:.1f}). Sleduj support {support:.3f} pro možný odraz."
