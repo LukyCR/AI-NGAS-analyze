@@ -191,7 +191,7 @@ Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
     try:
         client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.8-flash",
             contents=prompt,
         )
         safe_text = html.escape(response.text.strip())
