@@ -318,7 +318,7 @@ def sanitize_ai_levels(raw: dict | None, tf_data: dict) -> dict:
     raw_forecast = raw.get("forecast", [])
     forecast = []
     if isinstance(raw_forecast, list):
-        for item in raw_forecast[:4]:
+        for item in raw_forecast[:10]:
             num = valid_num(item)
             if num is not None:
                 forecast.append(num)
@@ -602,7 +602,7 @@ def build_html():
 
     <div class="ai-chart-card">
       <div class="ai-chart-top">
-        <h2>📈 AI Projekční graf (FX:NGAS + výhled dalších 4 svíček)</h2>
+        <h2>📈 AI Projekční graf (FX:NGAS + výhled dalších 10 svíček)</h2>
         <div class="tf-buttons">
           <button id="btn-m15" class="tf-btn active" onclick="renderAiChart('m15')">15M Timeframe</button>
           <button id="btn-h1" class="tf-btn" onclick="renderAiChart('h1')">1H Timeframe</button>
@@ -612,7 +612,7 @@ def build_html():
       <div class="legend">
         <span><i class="dot" style="background:#38bdf8;"></i> EMA 20</span>
         <span><i class="dot" style="background:#f59e0b;"></i> EMA 50</span>
-        <span><i class="dot" style="background:#a855f7;"></i> AI Projekce (+4 svíčky)</span>
+        <span><i class="dot" style="background:#a855f7;"></i> AI Projekce (+10 svíčky)</span>
         <span><i class="dot" style="background:#10b981;"></i> AI Cíl (TP)</span>
         <span><i class="dot" style="background:#ef4444;"></i> AI Invalidace (SL)</span>
         <span><i class="dot" style="background:#06b6d4;"></i> Potvrzení směru</span>
