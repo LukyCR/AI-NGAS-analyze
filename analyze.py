@@ -256,6 +256,38 @@ def format_candles_for_prompt(candles: list) -> str:
     )
 
 
+def build_ai_prompt(m15: dict, h1: dict, filename: str = "prompt.txt") -> str:
+    """Načte šablonu promptu z externího souboru a doplní čerstvá tržní data."""
+    market_data = f"""--- 15M SOUHRN ({m15['source']}) ---
+Cena: {m15['price']} | EMA20: {m15['ema20']} | EMA50: {m15['ema50']} | RSI: {m15['rsi']} | MACD: {m15['macd']}
+Support: {m15['support']} | Rezistence: {m15['resistance']} | Poslední formace: {m15['pattern']}
+Posledních 10 uzavřených 15M svíček (od nejstarší po nejnovější):
+{format_candles_for_prompt(m15['candles'])}
+
+--- 1H SOUHRN ({h1['source']}) ---
+Cena: {h1['price']} | EMA20: {h1['ema20']} | EMA50: {h1['ema50']} | RSI: {h1['rsi']} | MACD: {h1['macd']}
+Support: {h1['support']} | Rezistence: {h1['resistance']} | Poslední formace: {h1['pattern']}
+Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
+{format_candles_for_prompt(h1['candles'])}"""
+
+    prompt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+    if os.path.exists(prompt_path):
+        with open(prompt_path, "r", encoding="utf-8") as f:
+            template = f.read().strip()
+        print(f"Načten prompt ze souboru {filename}.", flush=True)
+    else:
+        print(f"Soubor {filename} nebyl nalezen, používám záložní prompt.", flush=True)
+        template = (
+            'Jsi zkušený intradenní technický analytik NGAS. Vrať výhradně platný JSON '
+            's klíči "commentary", "m15" a "h1" (direction, target, invalidation, confirmation, forecast).\n\n'
+            "[[MARKET_DATA]]"
+        )
+
+    if "[[MARKET_DATA]]" in template:
+        return template.replace("[[MARKET_DATA]]", market_data)
+    return f"{template}\n\n{market_data}"
+
+
 def sanitize_ai_levels(raw: dict | None, tf_data: dict) -> dict:
     """Ověří čísla z AI, aby graf nikdy nedostal neplatné nebo nesmyslné hodnoty."""
     if tf_data.get("error"):
@@ -323,46 +355,7 @@ def get_ai_analysis(m15: dict, h1: dict) -> dict:
         fallback["commentary"] = "AI komentář nebyl vygenerován, protože chybí aktuální tržní data."
         return fallback
 
-    prompt = f"""Jsi zkušený intradenní technický analytik amerického zemního plynu (NGAS / FX:NGAS).
-Analyzuj níže uvedených 10 posledních uzavřených svíček pro 15M i 1H timeframe.
-
-Vrať VÝHRADNĚ platný JSON přesně v této struktuře (bez markdown obalu):
-{{
-  "commentary": "Stručný, věcný komentář v češtině (max 5–6 vět). Zhodnoť momentum posledních 10 svíček, soulad/rozpor 15M a 1H a nejpravděpodobnější další scénář s klíčovými hladinami.",
-  "m15": {{
-    "direction": "UP nebo DOWN nebo NEUTRAL",
-    "target": 0.000,
-    "invalidation": 0.000,
-    "confirmation": 0.000,
-    "forecast": [0.000, 0.000, 0.000, 0.000]
-  }},
-  "h1": {{
-    "direction": "UP nebo DOWN nebo NEUTRAL",
-    "target": 0.000,
-    "invalidation": 0.000,
-    "confirmation": 0.000,
-    "forecast": [0.000, 0.000, 0.000, 0.000]
-  }}
-}}
-
-Pravidla pro čísla:
-- "target": nejbližší cílová cena (TP) podle tvého scénáře.
-- "invalidation": cena, kde je scénář neplatný (SL).
-- "confirmation": hladina průrazu/potvrzení směru.
-- "forecast": realistická postupná projekce uzavírací ceny pro další 4 svíčky daného timeframe navazující na aktuální cenu.
-
---- 15M SOUHRN ({m15['source']}) ---
-Cena: {m15['price']} | EMA20: {m15['ema20']} | EMA50: {m15['ema50']} | RSI: {m15['rsi']} | MACD: {m15['macd']}
-Support: {m15['support']} | Rezistence: {m15['resistance']} | Poslední formace: {m15['pattern']}
-Posledních 10 uzavřených 15M svíček (od nejstarší po nejnovější):
-{format_candles_for_prompt(m15['candles'])}
-
---- 1H SOUHRN ({h1['source']}) ---
-Cena: {h1['price']} | EMA20: {h1['ema20']} | EMA50: {h1['ema50']} | RSI: {h1['rsi']} | MACD: {h1['macd']}
-Support: {h1['support']} | Rezistence: {h1['resistance']} | Poslední formace: {h1['pattern']}
-Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
-{format_candles_for_prompt(h1['candles'])}
-"""
+    prompt = build_ai_prompt(m15, h1)
 
     models_to_try = [
         ("gemini-3.5-flash-lite", {"responseMimeType": "application/json"}),
