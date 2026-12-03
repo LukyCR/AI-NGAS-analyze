@@ -45,12 +45,12 @@ def to_chart_timestamp(ts) -> int:
 
 
 def fetch_candles(tv: TvDatafeed | None, tv_interval: Interval, yf_interval: str, yf_period: str):
-    """Primárně stahuje FX:NGAS z TradingView (max s), při záseku přepne na Yahoo NG=F."""
+    """Primárně stahuje FX:NGAS z TradingView (max 10s), při záseku přepne na Yahoo NG=F."""
     if tv is not None:
         try:
             print(f"Stahuji TradingView FX:NGAS ({yf_interval})...", flush=True)
             signal.signal(signal.SIGALRM, _timeout_handler)
-            signal.alarm()
+            signal.alarm(10)
             df = tv.get_hist(
                 symbol="NGAS",
                 exchange="FX",
@@ -279,7 +279,7 @@ Posledních 20 uzavřených 1H svíček (od nejstarší po nejnovější):
         print(f"Soubor {filename} nebyl nalezen, používám záložní prompt.", flush=True)
         template = (
             'Jsi zkušený intradenní technický analytik NGAS. Vrať výhradně platný JSON '
-            's klíči "commentary", "m15" a "h1" (direction, target, invalidation, confirmation, forecast).\n\n'
+            's klíči "commentary", "m15" a "h1" (direction, target, invalidation, confirmation, forecast s 10 hodnotami).\n\n'
             "[[MARKET_DATA]]"
         )
 
@@ -612,7 +612,7 @@ def build_html():
       <div class="legend">
         <span><i class="dot" style="background:#38bdf8;"></i> EMA 20</span>
         <span><i class="dot" style="background:#f59e0b;"></i> EMA 50</span>
-        <span><i class="dot" style="background:#a855f7;"></i> AI Projekce (+10 svíčky)</span>
+        <span><i class="dot" style="background:#a855f7;"></i> AI Projekce (+10 svíček)</span>
         <span><i class="dot" style="background:#10b981;"></i> AI Cíl (TP)</span>
         <span><i class="dot" style="background:#ef4444;"></i> AI Invalidace (SL)</span>
         <span><i class="dot" style="background:#06b6d4;"></i> Potvrzení směru</span>
