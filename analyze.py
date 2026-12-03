@@ -45,12 +45,12 @@ def to_chart_timestamp(ts) -> int:
 
 
 def fetch_candles(tv: TvDatafeed | None, tv_interval: Interval, yf_interval: str, yf_period: str):
-    """Primárně stahuje FX:NGAS z TradingView (max 10s), při záseku přepne na Yahoo NG=F."""
+    """Primárně stahuje FX:NGAS z TradingView (max s), při záseku přepne na Yahoo NG=F."""
     if tv is not None:
         try:
             print(f"Stahuji TradingView FX:NGAS ({yf_interval})...", flush=True)
             signal.signal(signal.SIGALRM, _timeout_handler)
-            signal.alarm(10)
+            signal.alarm()
             df = tv.get_hist(
                 symbol="NGAS",
                 exchange="FX",
@@ -134,10 +134,10 @@ def analyze_timeframe(
     df["MACD"] = ema12 - ema26
     df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
 
-    # Posledních 60 uzavřených svíček pro graf, 10 pro tabulku a AI (-1 se ještě tvoří)
+    # Posledních 60 uzavřených svíček pro graf, 20 pro tabulku a AI (-1 se ještě tvoří)
     closed_df = df.iloc[:-1]
     chart_df = closed_df.iloc[-60:]
-    last_10 = closed_df.iloc[-10:]
+    last_20 = closed_df.iloc[-20:]
     last = closed_df.iloc[-1]
     prev = closed_df.iloc[-2]
 
@@ -189,7 +189,7 @@ def analyze_timeframe(
         direction = "NEUTRAL"
 
     candles = []
-    for idx, row in last_10.iterrows():
+    for idx, row in last_20.iterrows():
         is_bull = float(row["Close"]) >= float(row["Open"])
         candles.append({
             "time": format_prague_time(idx),
@@ -261,13 +261,13 @@ def build_ai_prompt(m15: dict, h1: dict, filename: str = "prompt.txt") -> str:
     market_data = f"""--- 15M SOUHRN ({m15['source']}) ---
 Cena: {m15['price']} | EMA20: {m15['ema20']} | EMA50: {m15['ema50']} | RSI: {m15['rsi']} | MACD: {m15['macd']}
 Support: {m15['support']} | Rezistence: {m15['resistance']} | Poslední formace: {m15['pattern']}
-Posledních 10 uzavřených 15M svíček (od nejstarší po nejnovější):
+Posledních 20 uzavřených 15M svíček (od nejstarší po nejnovější):
 {format_candles_for_prompt(m15['candles'])}
 
 --- 1H SOUHRN ({h1['source']}) ---
 Cena: {h1['price']} | EMA20: {h1['ema20']} | EMA50: {h1['ema50']} | RSI: {h1['rsi']} | MACD: {h1['macd']}
 Support: {h1['support']} | Rezistence: {h1['resistance']} | Poslední formace: {h1['pattern']}
-Posledních 10 uzavřených 1H svíček (od nejstarší po nejnovější):
+Posledních 20 uzavřených 1H svíček (od nejstarší po nejnovější):
 {format_candles_for_prompt(h1['candles'])}"""
 
     prompt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
@@ -463,7 +463,7 @@ def render_candles_table(data: dict) -> str:
 
     return f"""
     <div class="card table-card">
-      <h3>{data['label']} – Posledních 10 svíček</h3>
+      <h3>{data['label']} – Posledních 20 svíček</h3>
       <div class="table-wrap">
         <table>
           <thead>
@@ -596,7 +596,7 @@ def build_html():
     <div class="summary">{summary}</div>
 
     <div class="ai-box">
-      <h2>🤖 AI Analytik (Gemini) – Vyhodnocení posledních 10 svíček</h2>
+      <h2>🤖 AI Analytik (Gemini) – Vyhodnocení posledních 20 svíček</h2>
       <p>{ai_result['commentary']}</p>
     </div>
 
