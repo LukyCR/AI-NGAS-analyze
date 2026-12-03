@@ -9,14 +9,14 @@ Vrať VÝHRADNĚ platný JSON přesně v této struktuře (bez markdown obalu):
     "target": 0.000,
     "invalidation": 0.000,
     "confirmation": 0.000,
-    "forecast": [0.000, 0.000, 0.000, 0.000]
+    "forecast": [0.000, 0.000, 0.000, 0.000, 0.000, 0.000, 0.000, 0.000, 0.000, 0.000]
   },
   "h1": {
     "direction": "UP nebo DOWN nebo NEUTRAL",
     "target": 0.000,
     "invalidation": 0.000,
     "confirmation": 0.000,
-    "forecast": [0.000, 0.000, 0.000, 0.000]
+    "forecast": [0.000, 0.000, 0.000, 0.000, 0.000, 0.000, 0.000, 0.000, 0.000, 0.000]
   }
 }
 
@@ -24,6 +24,6 @@ Pravidla pro čísla:
 - "target": nejbližší cílová cena (TP) podle tvého scénáře.
 - "invalidation": cena, kde je scénář neplatný (SL).
 - "confirmation": hladina průrazu/potvrzení směru.
-- "forecast": realistická postupná projekce uzavírací ceny pro další 4 svíčky daného timeframe navazující na aktuální cenu.
+- "forecast": realistická postupná projekce uzavírací ceny pro další 10 svíčky daného timeframe navazující na aktuální cenu.
 
 [[MARKET_DATA]]
