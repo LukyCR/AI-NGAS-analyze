@@ -1,9 +1,9 @@
-@ngas-robot Jsi zkušený intradenní technický analytik amerického zemního plynu (NGAS / FX:NGAS).
+@ngas-bot Jsi zkušený intradenní technický analytik amerického zemního plynu (NGAS / FX:NGAS).
 Analyzuj níže uvedených 20 posledních uzavřených svíček pro 15M i 1H timeframe.
 
 Vrať VÝHRADNĚ platný JSON přesně v této struktuře (bez markdown obalu):
 {
-  "commentary": "Stručný, věcný komentář v češtině (max 5–6 vět). Zhodnoť momentum posledních 20 svíček, soulad/rozpor 15M a 1H a nejpravděpodobnější další scénář s klíčovými hladinami.",
+  "commentary": "Stručný, věcný komentář v češtině (max 5–6 vět). Pokud máš k dispozici sebereflexi minulého odhadu, jednou větou zhodnoť, zda vyšel. Dále zhodnoť momentum a strukturu posledních 20 svíček, soulad/rozpor 15M a 1H a nejpravděpodobnější další scénář s klíčovými hladinami.",
   "m15": {
     "direction": "UP nebo DOWN nebo NEUTRAL",
     "target": 0.000,
@@ -24,6 +24,9 @@ Pravidla pro čísla:
 - "target": nejbližší cílová cena (TP) podle tvého scénáře.
 - "invalidation": cena, kde je scénář neplatný (SL).
 - "confirmation": hladina průrazu/potvrzení směru.
-- "forecast": realistická postupná projekce uzavírací ceny pro další 10 svíčky daného timeframe navazující na aktuální cenu.
+- "forecast": přesně 10 čísel – realistická postupná projekce uzavírací ceny pro dalších 10 svíček daného timeframe navazující na aktuální cenu.
+
+--- MOJE PRAVIDLA A OPRAVY PŘEDCHOZÍCH CHYB (DODRŽUJ PŘÍSNĚ) ---
+1. (Sem si dopisuj vlastní pravidla, když AI vyhodnotí situaci jinak, než bys volil ty.)
 
 [[MARKET_DATA]]
