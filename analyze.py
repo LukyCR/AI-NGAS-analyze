@@ -12,6 +12,8 @@ import requests
 import yfinance as yf
 from tvDatafeed import Interval, TvDatafeed
 
+HISTORY_FILE = "prediction_history.json"
+
 
 def _timeout_handler(signum, frame):
     raise TimeoutError("Vypršel časový limit připojení.")
@@ -42,6 +44,185 @@ def to_chart_timestamp(ts) -> int:
     dt = to_prague_dt(ts)
     offset = int(dt.utcoffset().total_seconds()) if dt.utcoffset() else 0
     return int(dt.timestamp()) + offset
+
+
+def load_history() -> dict:
+    if os.path.exists(HISTORY_FILE):
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                m15_hist = data.get("m15", [])
+                h1_hist = data.get("h1", [])
+                print(
+                    f"Načtena historie predikcí z {HISTORY_FILE}: 15M={len(m15_hist)}, 1H={len(h1_hist)} záznamů.",
+                    flush=True,
+                )
+                return {"m15": m15_hist, "h1": h1_hist}
+        except Exception as e:
+            print(f"Chyba při čtení {HISTORY_FILE}: {e}", flush=True)
+    else:
+        print(f"Soubor {HISTORY_FILE} zatím neexistuje (první běh nebo prázdná cache).", flush=True)
+    return {"m15": [], "h1": []}
+
+
+def save_history(history: dict, m15: dict, h1: dict, ai_result: dict):
+    now_str = datetime.now(ZoneInfo("Europe/Prague")).strftime("%d.%m. %H:%M")
+
+    for key, tf_data in (("m15", m15), ("h1", h1)):
+        if tf_data.get("error") or not tf_data.get("chart_candles"):
+            continue
+        ai = ai_result.get(key) or {}
+        forecast = ai.get("forecast") or []
+        if not forecast:
+            continue
+
+        last_candle = tf_data["chart_candles"][-1]
+        anchor_ts = last_candle["time"]
+        anchor_price = last_candle["close"]
+        step = tf_data["step_seconds"]
+
+        points = [{"time": anchor_ts, "value": anchor_price}]
+        for idx, val in enumerate(forecast, start=1):
+            points.append({"time": anchor_ts + step * idx, "value": val})
+
+        entry = {
+            "saved_at": now_str,
+            "candle_time": anchor_ts,
+            "candle_label": tf_data["candle_time"],
+            "anchor_price": anchor_price,
+            "direction": ai.get("direction", "NEUTRAL"),
+            "target": ai.get("target"),
+            "invalidation": ai.get("invalidation"),
+            "points": points,
+        }
+
+        items = [x for x in history.get(key, []) if x.get("candle_time") != anchor_ts]
+        items.append(entry)
+        items.sort(key=lambda x: x.get("candle_time", 0))
+        history[key] = items[-30:]
+
+    try:
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(history, f, ensure_ascii=False, indent=2)
+        print(
+            f"Historie predikcí uložena do {HISTORY_FILE} "
+            f"(15M={len(history.get('m15', []))}, 1H={len(history.get('h1', []))}).",
+            flush=True,
+        )
+    except Exception as e:
+        print(f"Chyba při ukládání {HISTORY_FILE}: {e}", flush=True)
+
+
+def evaluate_past_prediction(history_items: list, tf_data: dict) -> dict | None:
+    """Najde vhodný minulý odhad a porovná ho se skutečným vývojem svíček."""
+    if tf_data.get("error") or not tf_data.get("all_closed_candles") or not history_items:
+        return None
+
+    all_candles = tf_data["all_closed_candles"]
+    visible_start_ts = tf_data["chart_candles"][0]["time"]
+    current_last_ts = all_candles[-1]["time"]
+    step = tf_data["step_seconds"]
+
+    # Pouze predikce ze starších svíček, které jsou stále viditelné v grafu
+    candidates = [
+        p for p in history_items
+        if visible_start_ts <= p.get("candle_time", 0) < current_last_ts and p.get("points")
+    ]
+    if not candidates:
+        return None
+
+    # Preferujeme odhad starý 4 až 10 svíček, aby bylo dobře vidět srovnání s realitou
+    ideal = [
+        p for p in candidates
+        if 4 <= round((current_last_ts - p["candle_time"]) / step) <= 10
+    ]
+    chosen = ideal[-1] if ideal else candidates[-1]
+
+    anchor_ts = chosen["candle_time"]
+    anchor_price = float(chosen["anchor_price"])
+    direction = chosen.get("direction", "NEUTRAL")
+    target = chosen.get("target")
+    invalidation = chosen.get("invalidation")
+
+    candle_by_ts = {c["time"]: c for c in all_candles}
+    subsequent = [c for c in all_candles if c["time"] > anchor_ts][:10]
+    if not subsequent:
+        return None
+
+    # Porovnání jednotlivých bodů predikce se skutečnými Close hodnotami
+    errors = []
+    matched_count = 0
+    for pt in chosen["points"][1:]:
+        actual_c = candle_by_ts.get(pt["time"])
+        if actual_c:
+            errors.append(abs(actual_c["close"] - float(pt["value"])))
+            matched_count += 1
+
+    last_actual = subsequent[-1]
+    actual_move = last_actual["close"] - anchor_price
+    mae = (sum(errors) / len(errors)) if errors else None
+
+    tp_hit = False
+    sl_hit = False
+    for c in subsequent:
+        if direction == "UP":
+            if target is not None and c["high"] >= target:
+                tp_hit = True
+            if invalidation is not None and c["low"] <= invalidation:
+                sl_hit = True
+        elif direction == "DOWN":
+            if target is not None and c["low"] <= target:
+                tp_hit = True
+            if invalidation is not None and c["high"] >= invalidation:
+                sl_hit = True
+
+    if sl_hit and not tp_hit:
+        verdict = "CHYBA (zasažen Stop Loss)"
+        ok = False
+    elif tp_hit and not sl_hit:
+        verdict = "ÚSPĚCH (dosažen Cíl / TP)"
+        ok = True
+    elif direction == "UP":
+        ok = actual_move > 0
+        verdict = "ÚSPĚCH (směr nahoru vyšel)" if ok else "CHYBA (trh šel dolů proti odhadu UP)"
+    elif direction == "DOWN":
+        ok = actual_move < 0
+        verdict = "ÚSPĚCH (směr dolů vyšel)" if ok else "CHYBA (trh šel nahoru proti odhadu DOWN)"
+    else:
+        ok = abs(actual_move) <= anchor_price * 0.008
+        verdict = "ÚSPĚCH (trh zůstal v konsolidaci)" if ok else "CHYBA (trh se výrazně pohnul z pásma)"
+
+    pred_end = float(chosen["points"][min(len(subsequent), len(chosen["points"]) - 1)]["value"])
+    mae_str = f"{mae:.4f}" if mae is not None else "n/a"
+
+    prompt_summary = (
+        f"Odhad ze svíčky {chosen.get('candle_label', '?')} (cena {anchor_price:.3f}): "
+        f"AI predikovala {direction} (TP: {target}, SL: {invalidation}, odhadovaná cena po {len(subsequent)} svíčkách: {pred_end:.3f}). "
+        f"Skutečná cena: {last_actual['close']:.3f} (změna {actual_move:+.3f}), průměrná odchylka: {mae_str}. "
+        f"Vyhodnocení: {verdict}."
+    )
+
+    clean_points = []
+    last_t = -1
+    for pt in chosen["points"]:
+        t = int(pt["time"])
+        if t > last_t:
+            clean_points.append({"time": t, "value": round(float(pt["value"]), 4)})
+            last_t = t
+
+    return {
+        "candle_label": chosen.get("candle_label", ""),
+        "direction": direction,
+        "verdict": verdict,
+        "ok": ok,
+        "actual_move": round(actual_move, 4),
+        "candles_elapsed": len(subsequent),
+        "matched_count": matched_count,
+        "mae": round(mae, 4) if mae is not None else None,
+        "points": clean_points,
+        "prompt_summary": prompt_summary,
+    }
 
 
 def fetch_candles(tv: TvDatafeed | None, tv_interval: Interval, yf_interval: str, yf_period: str):
@@ -118,6 +299,7 @@ def analyze_timeframe(
             "error": "Data momentálně nejsou dostupná.",
             "candles": [],
             "chart_candles": [],
+            "all_closed_candles": [],
             "ema20_line": [],
             "ema50_line": [],
             "step_seconds": step_seconds,
@@ -202,6 +384,21 @@ def analyze_timeframe(
             "is_bull": is_bull,
         })
 
+    all_closed_candles = []
+    seen_all = set()
+    for idx, row in closed_df.iterrows():
+        ts_int = to_chart_timestamp(idx)
+        if ts_int in seen_all:
+            continue
+        seen_all.add(ts_int)
+        all_closed_candles.append({
+            "time": ts_int,
+            "open": round(float(row["Open"]), 4),
+            "high": round(float(row["High"]), 4),
+            "low": round(float(row["Low"]), 4),
+            "close": round(float(row["Close"]), 4),
+        })
+
     chart_candles = []
     ema20_line = []
     ema50_line = []
@@ -243,6 +440,7 @@ def analyze_timeframe(
         "direction": direction,
         "candles": candles,
         "chart_candles": chart_candles,
+        "all_closed_candles": all_closed_candles,
         "ema20_line": ema20_line,
         "ema50_line": ema50_line,
         "step_seconds": step_seconds,
@@ -256,9 +454,29 @@ def format_candles_for_prompt(candles: list) -> str:
     )
 
 
-def build_ai_prompt(m15: dict, h1: dict, filename: str = "prompt.txt") -> str:
-    """Načte šablonu promptu z externího souboru a doplní čerstvá tržní data."""
-    market_data = f"""--- 15M SOUHRN ({m15['source']}) ---
+def build_ai_prompt(
+    m15: dict,
+    h1: dict,
+    eval_m15: dict | None,
+    eval_h1: dict | None,
+    filename: str = "prompt.txt",
+) -> str:
+    """Načte šablonu promptu z externího souboru a doplní čerstvá tržní data i sebereflexi."""
+    reflection_lines = []
+    if eval_m15:
+        reflection_lines.append(f"15M: {eval_m15['prompt_summary']}")
+    if eval_h1:
+        reflection_lines.append(f"1H: {eval_h1['prompt_summary']}")
+
+    reflection_block = ""
+    if reflection_lines:
+        reflection_block = (
+            "--- AUTOMATICKÁ SEBEREFLEXE (POROVNÁNÍ TVÉHO MINULÉHO ODHADU S REALITOU) ---\n"
+            + "\n".join(reflection_lines)
+            + "\nPouč se z případné chyby (např. falešný průraz, příliš těsný SL, ignorování odporu) a zohledni ji v nové analýze.\n\n"
+        )
+
+    market_data = f"""{reflection_block}--- 15M SOUHRN ({m15['source']}) ---
 Cena: {m15['price']} | EMA20: {m15['ema20']} | EMA50: {m15['ema50']} | RSI: {m15['rsi']} | MACD: {m15['macd']}
 Support: {m15['support']} | Rezistence: {m15['resistance']} | Poslední formace: {m15['pattern']}
 Posledních 20 uzavřených 15M svíček (od nejstarší po nejnovější):
@@ -323,7 +541,6 @@ def sanitize_ai_levels(raw: dict | None, tf_data: dict) -> dict:
             if num is not None:
                 forecast.append(num)
 
-    # Záložní hodnoty pokud AI některé číslo vynechala
     if target is None:
         target = tf_data["resistance_num"] if direction == "UP" else tf_data["support_num"]
     if invalidation is None:
@@ -338,7 +555,22 @@ def sanitize_ai_levels(raw: dict | None, tf_data: dict) -> dict:
     }
 
 
-def get_ai_analysis(m15: dict, h1: dict) -> dict:
+def log_ai_prediction(ai_result: dict, raw_commentary: str):
+    """Vypíše novou AI predikci přehledně do logu GitHub Actions."""
+    print("=== NOVÁ AI PREDIKCE ===", flush=True)
+    for label, key in (("15M", "m15"), ("1H", "h1")):
+        d = ai_result.get(key, {})
+        print(
+            f"[{label}] Směr: {d.get('direction')} | TP: {d.get('target')} | "
+            f"SL: {d.get('invalidation')} | Potvrzení: {d.get('confirmation')}",
+            flush=True,
+        )
+        print(f"[{label}] Forecast (+10 svíček): {d.get('forecast')}", flush=True)
+    print(f"Komentář: {raw_commentary}", flush=True)
+    print("========================", flush=True)
+
+
+def get_ai_analysis(m15: dict, h1: dict, eval_m15: dict | None, eval_h1: dict | None) -> dict:
     """Vrátí textový komentář i strukturované hladiny a projekci pro graf."""
     fallback = {
         "commentary": "",
@@ -355,7 +587,7 @@ def get_ai_analysis(m15: dict, h1: dict) -> dict:
         fallback["commentary"] = "AI komentář nebyl vygenerován, protože chybí aktuální tržní data."
         return fallback
 
-    prompt = build_ai_prompt(m15, h1)
+    prompt = build_ai_prompt(m15, h1, eval_m15, eval_h1)
 
     models_to_try = [
         ("gemini-3.5-flash-lite", {"responseMimeType": "application/json"}),
@@ -384,7 +616,6 @@ def get_ai_analysis(m15: dict, h1: dict) -> dict:
                 if candidates:
                     parts = candidates[0].get("content", {}).get("parts", [])
                     raw_text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-                    # Odstranění případných ```json ... ``` značek
                     raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL).strip()
                     parsed = json.loads(raw_text)
 
@@ -393,11 +624,13 @@ def get_ai_analysis(m15: dict, h1: dict) -> dict:
                     safe_text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe_text)
                     safe_text = safe_text.replace("\n", "<br>")
 
-                    return {
+                    result = {
                         "commentary": safe_text or "AI nevrátila textový komentář.",
                         "m15": sanitize_ai_levels(parsed.get("m15"), m15),
                         "h1": sanitize_ai_levels(parsed.get("h1"), h1),
                     }
+                    log_ai_prediction(result, commentary)
+                    return result
 
             last_error = f"HTTP {resp.status_code} ({model_name}): {resp.text[:200]}"
             print(f"Gemini chyba: {last_error}", flush=True)
@@ -495,7 +728,23 @@ def build_html():
 
     m15 = analyze_timeframe(tv, Interval.in_15_minute, "15m", "5d", "15M Timeframe (Intradenní)", 900)
     h1 = analyze_timeframe(tv, Interval.in_1_hour, "1h", "1mo", "1H Timeframe (Hlavní směr)", 3600)
-    ai_result = get_ai_analysis(m15, h1)
+
+    history = load_history()
+    eval_m15 = evaluate_past_prediction(history.get("m15", []), m15)
+    eval_h1 = evaluate_past_prediction(history.get("h1", []), h1)
+
+    if eval_m15:
+        print(f"Sebereflexe 15M: {eval_m15['prompt_summary']}", flush=True)
+    else:
+        print("Sebereflexe 15M: Zatím chybí starší uzavřená svíčka k porovnání.", flush=True)
+
+    if eval_h1:
+        print(f"Sebereflexe 1H: {eval_h1['prompt_summary']}", flush=True)
+    else:
+        print("Sebereflexe 1H: Zatím chybí starší uzavřená svíčka k porovnání.", flush=True)
+
+    ai_result = get_ai_analysis(m15, h1, eval_m15, eval_h1)
+    save_history(history, m15, h1, ai_result)
 
     if m15.get("direction") == "UP" and h1.get("direction") == "UP":
         summary = "🟢 SILNÁ SHODA NAHORU – Oba timeframe (15m i 1H) potvrzují býčí trend."
@@ -514,6 +763,7 @@ def build_html():
             "ema50": m15.get("ema50_line", []),
             "step": m15.get("step_seconds", 900),
             "ai": ai_result["m15"],
+            "prev": eval_m15,
             "source": m15.get("source", ""),
         },
         "h1": {
@@ -522,6 +772,7 @@ def build_html():
             "ema50": h1.get("ema50_line", []),
             "step": h1.get("step_seconds", 3600),
             "ai": ai_result["h1"],
+            "prev": eval_h1,
             "source": h1.get("source", ""),
         },
     }
@@ -555,8 +806,9 @@ def build_html():
     .tf-buttons {{ display: flex; gap: 8px; }}
     .tf-btn {{ background: #0f172a; color: #cbd5e1; border: 1px solid #334155; padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.88rem; }}
     .tf-btn.active {{ background: #8b5cf6; color: #ffffff; border-color: #8b5cf6; }}
-    .ai-levels-bar {{ display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; font-size: 0.85rem; }}
+    .ai-levels-bar {{ display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; font-size: 0.85rem; }}
     .lvl-pill {{ background: #0f172a; padding: 6px 10px; border-radius: 6px; border: 1px solid #334155; }}
+    .prev-check {{ background: #0f172a; border-left: 4px solid #ec4899; padding: 10px 12px; border-radius: 6px; font-size: 0.85rem; color: #e2e8f0; margin-bottom: 10px; }}
     .legend {{ display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.8rem; color: #94a3b8; margin-bottom: 10px; }}
     .legend span {{ display: inline-flex; align-items: center; gap: 6px; }}
     .dot {{ width: 10px; height: 10px; border-radius: 50%; display: inline-block; }}
@@ -602,17 +854,19 @@ def build_html():
 
     <div class="ai-chart-card">
       <div class="ai-chart-top">
-        <h2>📈 AI Projekční graf (FX:NGAS + výhled dalších 10 svíček)</h2>
+        <h2>📈 AI Projekční graf (FX:NGAS + výhled 10 svíček vs. minulý odhad)</h2>
         <div class="tf-buttons">
           <button id="btn-m15" class="tf-btn active" onclick="renderAiChart('m15')">15M Timeframe</button>
           <button id="btn-h1" class="tf-btn" onclick="renderAiChart('h1')">1H Timeframe</button>
         </div>
       </div>
       <div id="ai-levels-bar" class="ai-levels-bar"></div>
+      <div id="prev-check-box" class="prev-check"></div>
       <div class="legend">
         <span><i class="dot" style="background:#38bdf8;"></i> EMA 20</span>
         <span><i class="dot" style="background:#f59e0b;"></i> EMA 50</span>
-        <span><i class="dot" style="background:#a855f7;"></i> AI Projekce (+10 svíček)</span>
+        <span><i class="dot" style="background:#a855f7;"></i> Nová AI Projekce (+10 svíček)</span>
+        <span><i class="dot" style="background:#ec4899;"></i> Minulý AI odhad (vs. realita)</span>
         <span><i class="dot" style="background:#10b981;"></i> AI Cíl (TP)</span>
         <span><i class="dot" style="background:#ef4444;"></i> AI Invalidace (SL)</span>
         <span><i class="dot" style="background:#06b6d4;"></i> Potvrzení směru</span>
@@ -703,6 +957,15 @@ def build_html():
       lastValueVisible: false,
     }});
 
+    const prevForecastSeries = chart.addLineSeries({{
+      color: "#ec4899",
+      lineWidth: 2,
+      lineStyle: LightweightCharts.LineStyle.LargeDashed,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      title: "Minulý odhad",
+    }});
+
     const forecastSeries = chart.addLineSeries({{
       color: "#a855f7",
       lineWidth: 3,
@@ -733,6 +996,25 @@ def build_html():
       ema20Series.setData(data.ema20);
       ema50Series.setData(data.ema50);
 
+      // Minulý AI odhad vykreslený přes reálné svíčky
+      const prev = data.prev;
+      const prevBox = document.getElementById("prev-check-box");
+      if (prev && prev.points && prev.points.length) {{
+        prevForecastSeries.setData(prev.points);
+        const icon = prev.ok ? "✅" : "❌";
+        const moveSign = prev.actual_move >= 0 ? "+" : "";
+        const maeText = prev.mae !== null ? ` | Prům. odchylka: <strong>${{prev.mae.toFixed(4)}}</strong>` : "";
+        prevBox.innerHTML =
+          `${{icon}} <strong>Zpětná kontrola (odhad z ${{prev.candle_label}}):</strong> ` +
+          `AI čekala <strong>${{prev.direction}}</strong> → realita po ${{prev.candles_elapsed}} svíčkách: ` +
+          `<strong>${{moveSign}}${{prev.actual_move.toFixed(3)}}</strong> (${{prev.verdict}})${{maeText}}`;
+      }} else {{
+        prevForecastSeries.setData([]);
+        prevBox.innerHTML =
+          "🕒 <strong>Zpětná kontrola:</strong> Zatím se čeká na uzavření další svíčky od uloženého odhadu — po dalším běhu se zde i v grafu ukáže porovnání s realitou.";
+      }}
+
+      // Aktuální AI projekce (+10 svíček)
       const ai = data.ai || {{}};
       const lastCandle = data.candles[data.candles.length - 1];
       const forecastPoints = [];
