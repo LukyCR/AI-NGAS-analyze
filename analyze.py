@@ -303,7 +303,6 @@ def backtest_current_pattern(closed_df: pd.DataFrame, horizon: int = 10) -> dict
     target_rsi_zone = _rsi_zone(float(curr["RSI"]))
     ema_label = "nad EMA20" if target_above_ema else "pod EMA20"
 
-    # Hledáme historické shody od svíčky 50 (kde už jsou EMA50/RSI stabilní) po len - horizon - 1
     end_idx = len(rows) - horizon - 1
     if end_idx <= 51:
         return None
@@ -340,7 +339,6 @@ def backtest_current_pattern(closed_df: pd.DataFrame, horizon: int = 10) -> dict
             if _rsi_zone(float(row_i["RSI"])) == target_rsi_zone:
                 exact_matches.append(outcome)
 
-    # Vybereme nejpřesnější filtr, který má alespoň 5 historických výskytů
     if len(exact_matches) >= 5:
         selected = exact_matches
         filter_desc = f"{target_pattern} + {ema_label} + {target_rsi_zone}"
@@ -420,6 +418,13 @@ def analyze_timeframe(
             "all_closed_candles": [],
             "ema20_line": [],
             "ema50_line": [],
+            "bb_upper_line": [],
+            "bb_lower_line": [],
+            "rsi_line": [],
+            "macd_line": [],
+            "macd_signal_line": [],
+            "macd_hist_line": [],
+            "ta_markers": [],
             "backtest": None,
             "step_seconds": step_seconds,
             "source": source,
@@ -430,12 +435,18 @@ def analyze_timeframe(
     df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
     df["RSI"] = calculate_rsi(df["Close"], 14)
 
+    bb_mid = df["Close"].rolling(window=20).mean()
+    bb_std = df["Close"].rolling(window=20).std()
+    df["BB_Upper"] = bb_mid + 2 * bb_std
+    df["BB_Lower"] = bb_mid - 2 * bb_std
+
     ema12 = df["Close"].ewm(span=12, adjust=False).mean()
     ema26 = df["Close"].ewm(span=26, adjust=False).mean()
     df["MACD"] = ema12 - ema26
     df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    df["MACD_Hist"] = df["MACD"] - df["MACD_Signal"]
 
-    # Posledních 60 uzavřených svíček pro graf, 20 pro tabulku a AI (-1 se ještě tvoří)
+    # Posledních 60 uzavřených svíček pro grafy, 20 pro tabulku a AI (-1 se ještě tvoří)
     closed_df = df.iloc[:-1]
     chart_df = closed_df.iloc[-60:]
     last_20 = closed_df.iloc[-20:]
@@ -523,12 +534,22 @@ def analyze_timeframe(
     chart_candles = []
     ema20_line = []
     ema50_line = []
+    bb_upper_line = []
+    bb_lower_line = []
+    rsi_line = []
+    macd_line = []
+    macd_signal_line = []
+    macd_hist_line = []
+    ta_markers = []
+
     seen_ts = set()
+    prev_row = None
     for idx, row in chart_df.iterrows():
         ts_int = to_chart_timestamp(idx)
         if ts_int in seen_ts:
             continue
         seen_ts.add(ts_int)
+
         chart_candles.append({
             "time": ts_int,
             "open": round(float(row["Open"]), 4),
@@ -538,6 +559,80 @@ def analyze_timeframe(
         })
         ema20_line.append({"time": ts_int, "value": round(float(row["EMA20"]), 4)})
         ema50_line.append({"time": ts_int, "value": round(float(row["EMA50"]), 4)})
+
+        if pd.notna(row["BB_Upper"]) and pd.notna(row["BB_Lower"]):
+            bb_upper_line.append({"time": ts_int, "value": round(float(row["BB_Upper"]), 4)})
+            bb_lower_line.append({"time": ts_int, "value": round(float(row["BB_Lower"]), 4)})
+
+        if pd.notna(row["RSI"]):
+            rsi_line.append({"time": ts_int, "value": round(float(row["RSI"]), 2)})
+
+        if pd.notna(row["MACD"]) and pd.notna(row["MACD_Signal"]):
+            hist_val = round(float(row["MACD_Hist"]), 5)
+            macd_line.append({"time": ts_int, "value": round(float(row["MACD"]), 5)})
+            macd_signal_line.append({"time": ts_int, "value": round(float(row["MACD_Signal"]), 5)})
+            macd_hist_line.append({
+                "time": ts_int,
+                "value": hist_val,
+                "color": "rgba(16, 185, 129, 0.55)" if hist_val >= 0 else "rgba(239, 68, 68, 0.55)",
+            })
+
+        # Značky technických událostí v grafu (EMA křížení + klíčové svíčkové formace)
+        if prev_row is not None:
+            ema_cross_up = prev_row["EMA20"] <= prev_row["EMA50"] and row["EMA20"] > row["EMA50"]
+            ema_cross_down = prev_row["EMA20"] >= prev_row["EMA50"] and row["EMA20"] < row["EMA50"]
+            pat = detect_pattern(row, prev_row)
+
+            if ema_cross_up:
+                ta_markers.append({
+                    "time": ts_int,
+                    "position": "belowBar",
+                    "color": "#38bdf8",
+                    "shape": "arrowUp",
+                    "text": "EMA ↑",
+                })
+            elif ema_cross_down:
+                ta_markers.append({
+                    "time": ts_int,
+                    "position": "aboveBar",
+                    "color": "#f59e0b",
+                    "shape": "arrowDown",
+                    "text": "EMA ↓",
+                })
+            elif "Býčí Engulfing" in pat:
+                ta_markers.append({
+                    "time": ts_int,
+                    "position": "belowBar",
+                    "color": "#10b981",
+                    "shape": "arrowUp",
+                    "text": "Engulf",
+                })
+            elif "Medvědí Engulfing" in pat:
+                ta_markers.append({
+                    "time": ts_int,
+                    "position": "aboveBar",
+                    "color": "#ef4444",
+                    "shape": "arrowDown",
+                    "text": "Engulf",
+                })
+            elif "Býčí Pin Bar" in pat:
+                ta_markers.append({
+                    "time": ts_int,
+                    "position": "belowBar",
+                    "color": "#10b981",
+                    "shape": "circle",
+                    "text": "Pin ↑",
+                })
+            elif "Medvědí Pin Bar" in pat:
+                ta_markers.append({
+                    "time": ts_int,
+                    "position": "aboveBar",
+                    "color": "#ef4444",
+                    "shape": "circle",
+                    "text": "Pin ↓",
+                })
+
+        prev_row = row
 
     return {
         "label": label,
@@ -565,6 +660,13 @@ def analyze_timeframe(
         "all_closed_candles": all_closed_candles,
         "ema20_line": ema20_line,
         "ema50_line": ema50_line,
+        "bb_upper_line": bb_upper_line,
+        "bb_lower_line": bb_lower_line,
+        "rsi_line": rsi_line,
+        "macd_line": macd_line,
+        "macd_signal_line": macd_signal_line,
+        "macd_hist_line": macd_hist_line,
+        "ta_markers": ta_markers,
         "step_seconds": step_seconds,
     }
 
@@ -912,6 +1014,16 @@ def build_html():
             "candles": m15.get("chart_candles", []),
             "ema20": m15.get("ema20_line", []),
             "ema50": m15.get("ema50_line", []),
+            "bb_upper": m15.get("bb_upper_line", []),
+            "bb_lower": m15.get("bb_lower_line", []),
+            "rsi": m15.get("rsi_line", []),
+            "macd": m15.get("macd_line", []),
+            "macd_signal": m15.get("macd_signal_line", []),
+            "macd_hist": m15.get("macd_hist_line", []),
+            "markers": m15.get("ta_markers", []),
+            "support": m15.get("support_num"),
+            "resistance": m15.get("resistance_num"),
+            "bias": m15.get("bias", ""),
             "step": m15.get("step_seconds", 900),
             "ai": ai_result["m15"],
             "prev": eval_m15,
@@ -921,6 +1033,16 @@ def build_html():
             "candles": h1.get("chart_candles", []),
             "ema20": h1.get("ema20_line", []),
             "ema50": h1.get("ema50_line", []),
+            "bb_upper": h1.get("bb_upper_line", []),
+            "bb_lower": h1.get("bb_lower_line", []),
+            "rsi": h1.get("rsi_line", []),
+            "macd": h1.get("macd_line", []),
+            "macd_signal": h1.get("macd_signal_line", []),
+            "macd_hist": h1.get("macd_hist_line", []),
+            "markers": h1.get("ta_markers", []),
+            "support": h1.get("support_num"),
+            "resistance": h1.get("resistance_num"),
+            "bias": h1.get("bias", ""),
             "step": h1.get("step_seconds", 3600),
             "ai": ai_result["h1"],
             "prev": eval_h1,
@@ -957,6 +1079,7 @@ def build_html():
     .tf-buttons {{ display: flex; gap: 8px; }}
     .tf-btn {{ background: #0f172a; color: #cbd5e1; border: 1px solid #334155; padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.88rem; }}
     .tf-btn.active {{ background: #8b5cf6; color: #ffffff; border-color: #8b5cf6; }}
+    .tf-btn.ta-active {{ background: #0ea5e9; color: #ffffff; border-color: #0ea5e9; }}
     .ai-levels-bar {{ display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; font-size: 0.85rem; }}
     .lvl-pill {{ background: #0f172a; padding: 6px 10px; border-radius: 6px; border: 1px solid #334155; }}
     .prev-check {{ background: #0f172a; border-left: 4px solid #ec4899; padding: 10px 12px; border-radius: 6px; font-size: 0.85rem; color: #e2e8f0; margin-bottom: 10px; }}
@@ -964,6 +1087,11 @@ def build_html():
     .legend span {{ display: inline-flex; align-items: center; gap: 6px; }}
     .dot {{ width: 10px; height: 10px; border-radius: 50%; display: inline-block; }}
     #ai-chart-container {{ width: 100%; height: 420px; border-radius: 8px; overflow: hidden; }}
+
+    .ta-sublabel {{ font-size: 0.78rem; color: #94a3b8; margin: 10px 0 4px 2px; font-weight: 600; }}
+    #ta-main-container {{ width: 100%; height: 340px; border-radius: 8px; overflow: hidden; }}
+    #ta-rsi-container {{ width: 100%; height: 140px; border-radius: 8px; overflow: hidden; }}
+    #ta-macd-container {{ width: 100%; height: 150px; border-radius: 8px; overflow: hidden; }}
 
     .cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; margin-bottom: 24px; }}
     .card {{ background: #1e293b; border-radius: 12px; padding: 20px; box-shadow: 0 4px 15px rgba(0,0,0,0.3); }}
@@ -1031,6 +1159,29 @@ def build_html():
       {render_card(h1)}
     </div>
 
+    <div class="ai-chart-card">
+      <div class="ai-chart-top">
+        <h2>📐 Technická analýza – Bollinger Bands, EMA, S/R, RSI & MACD</h2>
+        <div class="tf-buttons">
+          <button id="btn-ta-m15" class="tf-btn ta-active" onclick="renderTaChart('m15')">15M Timeframe</button>
+          <button id="btn-ta-h1" class="tf-btn" onclick="renderTaChart('h1')">1H Timeframe</button>
+        </div>
+      </div>
+      <div id="ta-levels-bar" class="ai-levels-bar"></div>
+      <div class="legend">
+        <span><i class="dot" style="background:#38bdf8;"></i> EMA 20</span>
+        <span><i class="dot" style="background:#f59e0b;"></i> EMA 50</span>
+        <span><i class="dot" style="background:#64748b;"></i> Bollinger Bands (20, 2)</span>
+        <span><i class="dot" style="background:#10b981;"></i> Support (20 svíček)</span>
+        <span><i class="dot" style="background:#ef4444;"></i> Rezistence (20 svíček)</span>
+      </div>
+      <div id="ta-main-container"></div>
+      <div class="ta-sublabel">RSI (14) – Hranice překoupeno (80) / střed (50) / přeprodáno (20)</div>
+      <div id="ta-rsi-container"></div>
+      <div class="ta-sublabel">MACD (12, 26, 9) – Modrá: MACD | Oranžová: Signal | Histogram</div>
+      <div id="ta-macd-container"></div>
+    </div>
+
     <h3 class="section-title">📊 Živý TradingView graf (FX:NGAS)</h3>
     <div class="chart-box">
       <div class="tradingview-widget-container" style="height:100%;width:100%">
@@ -1061,6 +1212,8 @@ def build_html():
 
   <script>
     const CHART_DATA = {chart_json};
+
+    // ===== 1. AI PROJEKČNÍ GRAF =====
     const container = document.getElementById("ai-chart-container");
 
     const chart = LightweightCharts.createChart(container, {{
@@ -1148,7 +1301,6 @@ def build_html():
       ema20Series.setData(data.ema20);
       ema50Series.setData(data.ema50);
 
-      // Minulý AI odhad vykreslený přes reálné svíčky
       const prev = data.prev;
       const prevBox = document.getElementById("prev-check-box");
       if (prev && prev.points && prev.points.length) {{
@@ -1166,7 +1318,6 @@ def build_html():
           "🕒 <strong>Zpětná kontrola:</strong> Zatím se čeká na uzavření další svíčky od uloženého odhadu — po dalším běhu se zde i v grafu ukáže porovnání s realitou.";
       }}
 
-      // Aktuální AI projekce (+10 svíček)
       const ai = data.ai || {{}};
       const lastCandle = data.candles[data.candles.length - 1];
       const forecastPoints = [];
@@ -1226,11 +1377,214 @@ def build_html():
       chart.timeScale().fitContent();
     }}
 
+    // ===== 2. GRAF TECHNICKÉ ANALÝZY (CENA + BB/EMA/SR + RSI + MACD) =====
+    const taMainEl = document.getElementById("ta-main-container");
+    const taRsiEl = document.getElementById("ta-rsi-container");
+    const taMacdEl = document.getElementById("ta-macd-container");
+
+    function createBaseChart(el, height, showTimeAxis) {{
+      return LightweightCharts.createChart(el, {{
+        width: el.clientWidth,
+        height: height,
+        layout: {{
+          background: {{ type: "solid", color: "#0f172a" }},
+          textColor: "#cbd5e1",
+        }},
+        grid: {{
+          vertLines: {{ color: "#1e293b" }},
+          horzLines: {{ color: "#1e293b" }},
+        }},
+        crosshair: {{
+          mode: LightweightCharts.CrosshairMode.Normal,
+        }},
+        rightPriceScale: {{
+          borderColor: "#334155",
+          minimumWidth: 68,
+        }},
+        timeScale: {{
+          borderColor: "#334155",
+          visible: showTimeAxis,
+          timeVisible: true,
+          secondsVisible: false,
+        }},
+      }});
+    }}
+
+    const taMainChart = createBaseChart(taMainEl, 340, false);
+    const taRsiChart = createBaseChart(taRsiEl, 140, false);
+    const taMacdChart = createBaseChart(taMacdEl, 150, true);
+
+    const taCandleSeries = taMainChart.addCandlestickSeries({{
+      upColor: "#10b981",
+      downColor: "#ef4444",
+      borderVisible: false,
+      wickUpColor: "#10b981",
+      wickDownColor: "#ef4444",
+    }});
+
+    const taBbUpper = taMainChart.addLineSeries({{
+      color: "rgba(148, 163, 184, 0.55)",
+      lineWidth: 1,
+      lineStyle: LightweightCharts.LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    }});
+
+    const taBbLower = taMainChart.addLineSeries({{
+      color: "rgba(148, 163, 184, 0.55)",
+      lineWidth: 1,
+      lineStyle: LightweightCharts.LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    }});
+
+    const taEma20 = taMainChart.addLineSeries({{
+      color: "#38bdf8",
+      lineWidth: 1.5,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    }});
+
+    const taEma50 = taMainChart.addLineSeries({{
+      color: "#f59e0b",
+      lineWidth: 1.5,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    }});
+
+    const taRsiSeries = taRsiChart.addLineSeries({{
+      color: "#c084fc",
+      lineWidth: 2,
+      priceLineVisible: false,
+      lastValueVisible: true,
+    }});
+
+    taRsiSeries.createPriceLine({{
+      price: 80,
+      color: "#ef4444",
+      lineWidth: 1,
+      lineStyle: LightweightCharts.LineStyle.Dashed,
+      axisLabelVisible: true,
+      title: "80",
+    }});
+    taRsiSeries.createPriceLine({{
+      price: 50,
+      color: "#475569",
+      lineWidth: 1,
+      lineStyle: LightweightCharts.LineStyle.Dotted,
+      axisLabelVisible: false,
+    }});
+    taRsiSeries.createPriceLine({{
+      price: 20,
+      color: "#10b981",
+      lineWidth: 1,
+      lineStyle: LightweightCharts.LineStyle.Dashed,
+      axisLabelVisible: true,
+      title: "20",
+    }});
+
+    const taMacdHist = taMacdChart.addHistogramSeries({{
+      priceFormat: {{ type: "price", precision: 4, minMove: 0.0001 }},
+      priceLineVisible: false,
+      lastValueVisible: false,
+    }});
+    const taMacdLine = taMacdChart.addLineSeries({{
+      color: "#38bdf8",
+      lineWidth: 1.5,
+      priceFormat: {{ type: "price", precision: 4, minMove: 0.0001 }},
+      priceLineVisible: false,
+      lastValueVisible: false,
+    }});
+    const taMacdSignal = taMacdChart.addLineSeries({{
+      color: "#f59e0b",
+      lineWidth: 1.5,
+      priceFormat: {{ type: "price", precision: 4, minMove: 0.0001 }},
+      priceLineVisible: false,
+      lastValueVisible: false,
+    }});
+
+    // Synchronizace posunu a zoomu mezi všemi 3 TA panely
+    const taCharts = [taMainChart, taRsiChart, taMacdChart];
+    let isSyncingTa = false;
+    taCharts.forEach((srcChart) => {{
+      srcChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {{
+        if (isSyncingTa || !range) return;
+        isSyncingTa = true;
+        taCharts.forEach((dstChart) => {{
+          if (dstChart !== srcChart) {{
+            dstChart.timeScale().setVisibleLogicalRange(range);
+          }}
+        }});
+        isSyncingTa = false;
+      }});
+    }});
+
+    let activeTaLines = [];
+
+    function renderTaChart(tf) {{
+      document.getElementById("btn-ta-m15").classList.toggle("ta-active", tf === "m15");
+      document.getElementById("btn-ta-h1").classList.toggle("ta-active", tf === "h1");
+
+      const data = CHART_DATA[tf];
+      if (!data || !data.candles.length) {{
+        return;
+      }}
+
+      activeTaLines.forEach(line => taCandleSeries.removePriceLine(line));
+      activeTaLines = [];
+
+      taCandleSeries.setData(data.candles);
+      taEma20.setData(data.ema20);
+      taEma50.setData(data.ema50);
+      taBbUpper.setData(data.bb_upper || []);
+      taBbLower.setData(data.bb_lower || []);
+      taCandleSeries.setMarkers(data.markers || []);
+
+      taRsiSeries.setData(data.rsi || []);
+      taMacdHist.setData(data.macd_hist || []);
+      taMacdLine.setData(data.macd || []);
+      taMacdSignal.setData(data.macd_signal || []);
+
+      const pills = [];
+      if (data.bias) {{
+        pills.push(`<div class="lvl-pill">TA Verdikt: <strong>${{data.bias}}</strong></div>`);
+      }}
+      if (data.support !== null && data.support !== undefined) {{
+        activeTaLines.push(taCandleSeries.createPriceLine({{
+          price: data.support,
+          color: "#10b981",
+          lineWidth: 1.5,
+          lineStyle: LightweightCharts.LineStyle.Dotted,
+          axisLabelVisible: true,
+          title: "Support",
+        }}));
+        pills.push(`<div class="lvl-pill" style="color:#10b981;">Support: <strong>${{data.support.toFixed(3)}}</strong></div>`);
+      }}
+      if (data.resistance !== null && data.resistance !== undefined) {{
+        activeTaLines.push(taCandleSeries.createPriceLine({{
+          price: data.resistance,
+          color: "#ef4444",
+          lineWidth: 1.5,
+          lineStyle: LightweightCharts.LineStyle.Dotted,
+          axisLabelVisible: true,
+          title: "Rezistence",
+        }}));
+        pills.push(`<div class="lvl-pill" style="color:#ef4444;">Rezistence: <strong>${{data.resistance.toFixed(3)}}</strong></div>`);
+      }}
+
+      document.getElementById("ta-levels-bar").innerHTML = pills.join("");
+      taMainChart.timeScale().fitContent();
+    }}
+
     window.addEventListener("resize", () => {{
       chart.applyOptions({{ width: container.clientWidth }});
+      taMainChart.applyOptions({{ width: taMainEl.clientWidth }});
+      taRsiChart.applyOptions({{ width: taRsiEl.clientWidth }});
+      taMacdChart.applyOptions({{ width: taMacdEl.clientWidth }});
     }});
 
     renderAiChart("m15");
+    renderTaChart("m15");
   </script>
 </body>
 </html>
