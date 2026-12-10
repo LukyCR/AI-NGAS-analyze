@@ -124,7 +124,6 @@ def evaluate_past_prediction(history_items: list, tf_data: dict) -> dict | None:
     current_last_ts = all_candles[-1]["time"]
     step = tf_data["step_seconds"]
 
-    # Pouze predikce ze starších svíček, které jsou stále viditelné v grafu
     candidates = [
         p for p in history_items
         if visible_start_ts <= p.get("candle_time", 0) < current_last_ts and p.get("points")
@@ -132,7 +131,6 @@ def evaluate_past_prediction(history_items: list, tf_data: dict) -> dict | None:
     if not candidates:
         return None
 
-    # Preferujeme odhad starý 4 až 10 svíček, aby bylo dobře vidět srovnání s realitou
     ideal = [
         p for p in candidates
         if 4 <= round((current_last_ts - p["candle_time"]) / step) <= 10
@@ -150,7 +148,6 @@ def evaluate_past_prediction(history_items: list, tf_data: dict) -> dict | None:
     if not subsequent:
         return None
 
-    # Porovnání jednotlivých bodů predikce se skutečnými Close hodnotami
     errors = []
     matched_count = 0
     for pt in chosen["points"][1:]:
@@ -226,17 +223,17 @@ def evaluate_past_prediction(history_items: list, tf_data: dict) -> dict | None:
 
 
 def fetch_candles(tv: TvDatafeed | None, tv_interval: Interval, yf_interval: str, yf_period: str):
-    """Primárně stahuje FX:NGAS z TradingView (max 10s), při záseku přepne na Yahoo NG=F."""
+    """Primárně stahuje 600 svíček FX:NGAS z TradingView (max 10s), při záseku přepne na Yahoo NG=F."""
     if tv is not None:
         try:
-            print(f"Stahuji TradingView FX:NGAS ({yf_interval})...", flush=True)
+            print(f"Stahuji TradingView FX:NGAS ({yf_interval}, 600 svíček)...", flush=True)
             signal.signal(signal.SIGALRM, _timeout_handler)
             signal.alarm(10)
             df = tv.get_hist(
                 symbol="NGAS",
                 exchange="FX",
                 interval=tv_interval,
-                n_bars=120,
+                n_bars=600,
             )
             signal.alarm(0)
             if df is not None and len(df) >= 55:
@@ -249,13 +246,13 @@ def fetch_candles(tv: TvDatafeed | None, tv_interval: Interval, yf_interval: str
                         "volume": "Volume",
                     }
                 )
-                print("TradingView OK.", flush=True)
+                print(f"TradingView OK ({len(df)} svíček).", flush=True)
                 return df, "TradingView (FX:NGAS)"
         except Exception as e:
             signal.alarm(0)
             print(f"TradingView selhal/vypršel limit: {e}", flush=True)
 
-    print(f"Přepínám na záložní Yahoo Finance NG=F ({yf_interval})...", flush=True)
+    print(f"Přepínám na záložní Yahoo Finance NG=F ({yf_interval}, {yf_period})...", flush=True)
     df = yf.download("NG=F", period=yf_period, interval=yf_interval, progress=False)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
@@ -284,6 +281,127 @@ def detect_pattern(last, prev) -> str:
     return "Standardní býčí svíčka" if curr_bull else "Standardní medvědí svíčka"
 
 
+def _rsi_zone(rsi_val: float) -> str:
+    if rsi_val >= 65:
+        return "vysoké RSI (>=65)"
+    if rsi_val <= 35:
+        return "nízké RSI (<=35)"
+    return "střední RSI (35–65)"
+
+
+def backtest_current_pattern(closed_df: pd.DataFrame, horizon: int = 10) -> dict | None:
+    """Provede zpětný test aktuální svíčkové formace na historických svíčkách (výsledek po 10 svíčkách)."""
+    if len(closed_df) < 70:
+        return None
+
+    rows = closed_df[["Open", "High", "Low", "Close", "EMA20", "RSI"]].to_dict("records")
+    curr = rows[-1]
+    prev = rows[-2]
+
+    target_pattern = detect_pattern(curr, prev)
+    target_above_ema = curr["Close"] > curr["EMA20"]
+    target_rsi_zone = _rsi_zone(float(curr["RSI"]))
+    ema_label = "nad EMA20" if target_above_ema else "pod EMA20"
+
+    # Hledáme historické shody od svíčky 50 (kde už jsou EMA50/RSI stabilní) po len - horizon - 1
+    end_idx = len(rows) - horizon - 1
+    if end_idx <= 51:
+        return None
+
+    exact_matches = []
+    ema_matches = []
+    pattern_matches = []
+
+    for i in range(51, end_idx):
+        row_i = rows[i]
+        row_prev = rows[i - 1]
+        pat_i = detect_pattern(row_i, row_prev)
+        if pat_i != target_pattern:
+            continue
+
+        entry_close = float(row_i["Close"])
+        future = rows[i + 1 : i + 1 + horizon]
+        exit_close = float(future[-1]["Close"])
+        exit_5 = float(future[min(4, len(future) - 1)]["Close"])
+        max_high = max(float(f["High"]) for f in future)
+        min_low = min(float(f["Low"]) for f in future)
+
+        outcome = {
+            "move_10": exit_close - entry_close,
+            "move_5": exit_5 - entry_close,
+            "max_up": max_high - entry_close,
+            "max_down": min_low - entry_close,
+        }
+
+        pattern_matches.append(outcome)
+        same_ema = (row_i["Close"] > row_i["EMA20"]) == target_above_ema
+        if same_ema:
+            ema_matches.append(outcome)
+            if _rsi_zone(float(row_i["RSI"])) == target_rsi_zone:
+                exact_matches.append(outcome)
+
+    # Vybereme nejpřesnější filtr, který má alespoň 5 historických výskytů
+    if len(exact_matches) >= 5:
+        selected = exact_matches
+        filter_desc = f"{target_pattern} + {ema_label} + {target_rsi_zone}"
+    elif len(ema_matches) >= 5:
+        selected = ema_matches
+        filter_desc = f"{target_pattern} + {ema_label}"
+    elif len(pattern_matches) >= 3:
+        selected = pattern_matches
+        filter_desc = f"{target_pattern} (všechny pozice vůči EMA)"
+    else:
+        return {
+            "count": len(pattern_matches),
+            "filter_desc": target_pattern,
+            "summary_short": f"Málo historických výskytů ({len(pattern_matches)}×) pro spolehlivou statistiku.",
+            "prompt_summary": (
+                f"Aktuální formace '{target_pattern}' se v dostupné historii ({len(rows)} svíček) "
+                f"vyskytla pouze {len(pattern_matches)}× – nedostatečný vzorek pro zpětný test."
+            ),
+        }
+
+    count = len(selected)
+    up_count = sum(1 for x in selected if x["move_10"] > 0)
+    down_count = sum(1 for x in selected if x["move_10"] < 0)
+    up_pct = (up_count / count) * 100
+    down_pct = (down_count / count) * 100
+
+    avg_move_10 = sum(x["move_10"] for x in selected) / count
+    avg_move_5 = sum(x["move_5"] for x in selected) / count
+    avg_max_up = sum(x["max_up"] for x in selected) / count
+    avg_max_down = sum(x["max_down"] for x in selected) / count
+
+    summary_short = (
+        f"Vzorek {count}× ({filter_desc}): "
+        f"Nahoru {up_count}× ({up_pct:.0f}%) / Dolů {down_count}× ({down_pct:.0f}%) | "
+        f"Prům. po 10 svíčkách: {avg_move_10:+.3f} | "
+        f"Max rozptyl: +{avg_max_up:.3f} / {avg_max_down:.3f}"
+    )
+
+    prompt_summary = (
+        f"Zpětný test na {len(rows)} historických svíčkách pro situaci [{filter_desc}]: "
+        f"nalezeno {count} historických výskytů. "
+        f"Po {horizon} svíčkách cena rostla v {up_count} případech ({up_pct:.0f} %) a klesala v {down_count} případech ({down_pct:.0f} %). "
+        f"Průměrný posun po 5 svíčkách: {avg_move_5:+.3f}, po {horizon} svíčkách: {avg_move_10:+.3f}. "
+        f"Průměrný maximální výkyv během {horizon} svíček: nahoru +{avg_max_up:.3f}, dolů {avg_max_down:.3f}."
+    )
+
+    return {
+        "count": count,
+        "up_count": up_count,
+        "down_count": down_count,
+        "up_pct": round(up_pct, 1),
+        "down_pct": round(down_pct, 1),
+        "avg_move_10": round(avg_move_10, 4),
+        "avg_max_up": round(avg_max_up, 4),
+        "avg_max_down": round(avg_max_down, 4),
+        "filter_desc": filter_desc,
+        "summary_short": summary_short,
+        "prompt_summary": prompt_summary,
+    }
+
+
 def analyze_timeframe(
     tv: TvDatafeed | None,
     tv_interval: Interval,
@@ -302,6 +420,7 @@ def analyze_timeframe(
             "all_closed_candles": [],
             "ema20_line": [],
             "ema50_line": [],
+            "backtest": None,
             "step_seconds": step_seconds,
             "source": source,
         }
@@ -322,6 +441,8 @@ def analyze_timeframe(
     last_20 = closed_df.iloc[-20:]
     last = closed_df.iloc[-1]
     prev = closed_df.iloc[-2]
+
+    backtest = backtest_current_pattern(closed_df, horizon=10)
 
     price = float(last["Close"])
     ema20 = float(last["EMA20"])
@@ -434,6 +555,7 @@ def analyze_timeframe(
         "resistance": f"{resistance:.3f}",
         "resistance_num": round(resistance, 4),
         "pattern": pattern,
+        "backtest": backtest,
         "bias": bias,
         "color": color,
         "outlook": outlook,
@@ -461,7 +583,7 @@ def build_ai_prompt(
     eval_h1: dict | None,
     filename: str = "prompt.txt",
 ) -> str:
-    """Načte šablonu promptu z externího souboru a doplní čerstvá tržní data i sebereflexi."""
+    """Načte šablonu promptu z externího souboru a doplní tržní data, sebereflexi i zpětný test formací."""
     reflection_lines = []
     if eval_m15:
         reflection_lines.append(f"15M: {eval_m15['prompt_summary']}")
@@ -476,7 +598,21 @@ def build_ai_prompt(
             + "\nPouč se z případné chyby (např. falešný průraz, příliš těsný SL, ignorování odporu) a zohledni ji v nové analýze.\n\n"
         )
 
-    market_data = f"""{reflection_block}--- 15M SOUHRN ({m15['source']}) ---
+    bt_lines = []
+    if m15.get("backtest"):
+        bt_lines.append(f"15M: {m15['backtest']['prompt_summary']}")
+    if h1.get("backtest"):
+        bt_lines.append(f"1H: {h1['backtest']['prompt_summary']}")
+
+    backtest_block = ""
+    if bt_lines:
+        backtest_block = (
+            "--- ZPĚTNÝ TEST AKTUÁLNÍCH SVÍČKOVÝCH FORMACÍ NA HISTORII FX:NGAS ---\n"
+            + "\n".join(bt_lines)
+            + "\nZohledni tuto historickou úspěšnost i průměrné maximální výkyvy při volbě směru, TP a SL.\n\n"
+        )
+
+    market_data = f"""{reflection_block}{backtest_block}--- 15M SOUHRN ({m15['source']}) ---
 Cena: {m15['price']} | EMA20: {m15['ema20']} | EMA50: {m15['ema50']} | RSI: {m15['rsi']} | MACD: {m15['macd']}
 Support: {m15['support']} | Rezistence: {m15['resistance']} | Poslední formace: {m15['pattern']}
 Posledních 20 uzavřených 15M svíček (od nejstarší po nejnovější):
@@ -648,6 +784,15 @@ def render_card(data: dict) -> str:
     if data.get("error"):
         return f'<div class="card"><h2>{data["label"]}</h2><p>{data["error"]}</p></div>'
 
+    bt = data.get("backtest")
+    bt_html = ""
+    if bt:
+        bt_html = (
+            f'<div class="backtest-box">'
+            f'<strong>📊 Zpětný test formace (10 svíček):</strong> {html.escape(bt["summary_short"])}'
+            f'</div>'
+        )
+
     return f"""
     <div class="card" style="border-top: 4px solid {data['color']};">
       <div class="card-header">
@@ -670,6 +815,7 @@ def render_card(data: dict) -> str:
         <div><span>Rezistence</span><strong>{data['resistance']}</strong></div>
       </div>
       <div class="pattern"><strong>Poslední formace:</strong> {data['pattern']}</div>
+      {bt_html}
     </div>
     """
 
@@ -726,8 +872,13 @@ def build_html():
         print(f"Nepodařilo se inicializovat TvDatafeed: {e}", flush=True)
         tv = None
 
-    m15 = analyze_timeframe(tv, Interval.in_15_minute, "15m", "5d", "15M Timeframe (Intradenní)", 900)
-    h1 = analyze_timeframe(tv, Interval.in_1_hour, "1h", "1mo", "1H Timeframe (Hlavní směr)", 3600)
+    m15 = analyze_timeframe(tv, Interval.in_15_minute, "15m", "1mo", "15M Timeframe (Intradenní)", 900)
+    h1 = analyze_timeframe(tv, Interval.in_1_hour, "1h", "3mo", "1H Timeframe (Hlavní směr)", 3600)
+
+    if m15.get("backtest"):
+        print(f"Zpětný test 15M: {m15['backtest']['summary_short']}", flush=True)
+    if h1.get("backtest"):
+        print(f"Zpětný test 1H: {h1['backtest']['summary_short']}", flush=True)
 
     history = load_history()
     eval_m15 = evaluate_past_prediction(history.get("m15", []), m15)
@@ -827,6 +978,7 @@ def build_html():
     .grid-metrics span {{ display: block; font-size: 0.75rem; color: #94a3b8; }}
     .grid-metrics strong {{ font-size: 1rem; }}
     .pattern {{ font-size: 0.9rem; color: #cbd5e1; padding-top: 10px; border-top: 1px solid #334155; }}
+    .backtest-box {{ margin-top: 10px; padding: 10px 12px; background: #0f172a; border-left: 3px solid #38bdf8; border-radius: 6px; font-size: 0.83rem; color: #cbd5e1; line-height: 1.45; }}
     .chart-box {{ height: 500px; border-radius: 12px; overflow: hidden; border: 1px solid #334155; margin-bottom: 24px; }}
     .section-title {{ margin: 0 0 10px 0; font-size: 1.1rem; color: #cbd5e1; }}
     .table-wrap {{ overflow-x: auto; }}
