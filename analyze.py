@@ -795,7 +795,7 @@ def sanitize_ai_levels(raw: dict | None, tf_data: dict) -> dict:
 
 def log_ai_prediction(ai_result: dict, raw_commentary: str):
     """Vypíše novou AI predikci přehledně do logu GitHub Actions."""
-    print("=== NOVÁ AI PREDIKCE ===", flush=True)
+    print(f"=== NOVÁ AI PREDIKCE ({ai_result.get('model_used', '?')}) ===", flush=True)
     for label, key in (("15M", "m15"), ("1H", "h1")):
         d = ai_result.get(key, {})
         print(
@@ -805,13 +805,14 @@ def log_ai_prediction(ai_result: dict, raw_commentary: str):
         )
         print(f"[{label}] Forecast (+10 svíček): {d.get('forecast')}", flush=True)
     print(f"Komentář: {raw_commentary}", flush=True)
-    print("========================", flush=True)
+    print("========================================", flush=True)
 
 
 def get_ai_analysis(m15: dict, h1: dict, eval_m15: dict | None, eval_h1: dict | None) -> dict:
-    """Vrátí textový komentář i strukturované hladiny a projekci pro graf."""
+    """Vrátí textový komentář, použitý model i strukturované hladiny a projekci pro graf."""
     fallback = {
         "commentary": "",
+        "model_used": "Nedostupný",
         "m15": sanitize_ai_levels(None, m15),
         "h1": sanitize_ai_levels(None, h1),
     }
@@ -828,12 +829,31 @@ def get_ai_analysis(m15: dict, h1: dict, eval_m15: dict | None, eval_h1: dict | 
     prompt = build_ai_prompt(m15, h1, eval_m15, eval_h1)
 
     models_to_try = [
-        ("gemini-3.5-flash-lite", {"responseMimeType": "application/json"}),
-        ("gemini-3.5-flash-lite", {"responseMimeType": "application/json"}),
+        (
+            "gemini-3.8-flash",
+            "gemini-3.8-flash (MEDIUM)",
+            {
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingLevel": "MEDIUM"},
+            },
+        ),
+        (
+            "gemini-3.8-flash",
+            "gemini-3.8-flash (LOW)",
+            {
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingLevel": "LOW"},
+            },
+        ),
+        (
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite (záloha)",
+            {"responseMimeType": "application/json"},
+        ),
     ]
 
     last_error = "Neznámá chyba"
-    for attempt, (model_name, gen_config) in enumerate(models_to_try, start=1):
+    for attempt, (model_name, model_label, gen_config) in enumerate(models_to_try, start=1):
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model_name}:generateContent?key={api_key}"
@@ -844,9 +864,9 @@ def get_ai_analysis(m15: dict, h1: dict, eval_m15: dict | None, eval_h1: dict | 
         }
 
         try:
-            print(f"Pokus {attempt}: Volám {model_name} (JSON mód)...", flush=True)
-            resp = requests.post(url, json=payload, timeout=(10, 60))
-            print(f"HTTP status ({model_name}): {resp.status_code}", flush=True)
+            print(f"Pokus {attempt}: Volám {model_label} (JSON mód)...", flush=True)
+            resp = requests.post(url, json=payload, timeout=(10, 90))
+            print(f"HTTP status ({model_label}): {resp.status_code}", flush=True)
 
             if resp.status_code == 200:
                 data = resp.json()
@@ -864,16 +884,17 @@ def get_ai_analysis(m15: dict, h1: dict, eval_m15: dict | None, eval_h1: dict | 
 
                     result = {
                         "commentary": safe_text or "AI nevrátila textový komentář.",
+                        "model_used": model_label,
                         "m15": sanitize_ai_levels(parsed.get("m15"), m15),
                         "h1": sanitize_ai_levels(parsed.get("h1"), h1),
                     }
                     log_ai_prediction(result, commentary)
                     return result
 
-            last_error = f"HTTP {resp.status_code} ({model_name}): {resp.text[:200]}"
+            last_error = f"HTTP {resp.status_code} ({model_label}): {resp.text[:200]}"
             print(f"Gemini chyba: {last_error}", flush=True)
         except Exception as e:
-            last_error = f"{model_name}: {e}"
+            last_error = f"{model_label}: {e}"
             print(f"Gemini AI výjimka: {last_error}", flush=True)
 
         time.sleep(3)
@@ -1052,6 +1073,7 @@ def build_html():
     chart_json = json.dumps(chart_payload).replace("</", "<\\/")
 
     now_str = datetime.now(ZoneInfo("Europe/Prague")).strftime("%d.%m.%Y %H:%M:%S CET")
+    model_badge_text = html.escape(ai_result.get("model_used", "Gemini"))
 
     html_output = f"""<!DOCTYPE html>
 <html lang="cs">
@@ -1070,7 +1092,9 @@ def build_html():
     .updated {{ color: #94a3b8; font-size: 0.9rem; }}
     .summary {{ padding: 14px 18px; border-radius: 10px; background: #1e293b; border-left: 5px solid {sum_color}; margin-bottom: 20px; font-weight: 600; }}
     .ai-box {{ background: #1e293b; border-radius: 12px; padding: 20px; border-left: 5px solid #8b5cf6; margin-bottom: 20px; box-shadow: 0 4px 15px rgba(0,0,0,0.3); }}
-    .ai-box h2 {{ margin: 0 0 10px 0; font-size: 1.15rem; color: #c4b5fd; }}
+    .ai-box-header {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }}
+    .ai-box h2 {{ margin: 0; font-size: 1.15rem; color: #c4b5fd; }}
+    .model-badge {{ background: #8b5cf622; color: #c4b5fd; border: 1px solid #8b5cf666; padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }}
     .ai-box p {{ margin: 0; line-height: 1.65; color: #e2e8f0; }}
 
     .ai-chart-card {{ background: #1e293b; border-radius: 12px; padding: 18px; border: 1px solid #334155; margin-bottom: 24px; box-shadow: 0 4px 15px rgba(0,0,0,0.3); }}
@@ -1128,7 +1152,10 @@ def build_html():
     <div class="summary">{summary}</div>
 
     <div class="ai-box">
-      <h2>🤖 AI Analytik (Gemini) – Vyhodnocení posledních 20 svíček</h2>
+      <div class="ai-box-header">
+        <h2>🤖 AI Analytik (Gemini) – Vyhodnocení posledních 20 svíček</h2>
+        <span class="model-badge">Model: {model_badge_text}</span>
+      </div>
       <p>{ai_result['commentary']}</p>
     </div>
 
