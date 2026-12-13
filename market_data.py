@@ -1,435 +1,484 @@
-import html
-import json
-import os
-import re
-import time
-from datetime import datetime
+import signal
 from zoneinfo import ZoneInfo
 
-import requests
+import pandas as pd
+import yfinance as yf
+from tvDatafeed import Interval, TvDatafeed
 
-HISTORY_FILE = "prediction_history.json"
+
+def _timeout_handler(signum, frame):
+    raise TimeoutError("Vypršel časový limit připojení.")
 
 
-def load_history() -> dict:
-    if os.path.exists(HISTORY_FILE):
+def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, 1e-10)
+    return 100 - (100 / (1 + rs))
+
+
+def to_prague_dt(ts):
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return ts.tz_convert("Europe/Prague")
+
+
+def format_prague_time(ts) -> str:
+    return to_prague_dt(ts).strftime("%d.%m. %H:%M")
+
+
+def to_chart_timestamp(ts) -> int:
+    """Posune Unix timestamp o CET/CEST offset, aby Lightweight Charts ukazoval pražský čas."""
+    dt = to_prague_dt(ts)
+    offset = int(dt.utcoffset().total_seconds()) if dt.utcoffset() else 0
+    return int(dt.timestamp()) + offset
+
+
+def fetch_candles(tv: TvDatafeed | None, tv_interval: Interval, yf_interval: str, yf_period: str):
+    """Primárně stahuje 600 svíček FX:NGAS z TradingView (max 10s), při záseku přepne na Yahoo NG=F."""
+    if tv is not None:
         try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                m15_hist = data.get("m15", [])
-                h1_hist = data.get("h1", [])
-                print(
-                    f"Načtena historie predikcí z {HISTORY_FILE}: 15M={len(m15_hist)}, 1H={len(h1_hist)} záznamů.",
-                    flush=True,
+            print(f"Stahuji TradingView FX:NGAS ({yf_interval}, 600 svíček)...", flush=True)
+            signal.signal(signal.SIGALRM, _timeout_handler)
+            signal.alarm(10)
+            df = tv.get_hist(
+                symbol="NGAS",
+                exchange="FX",
+                interval=tv_interval,
+                n_bars=600,
+            )
+            signal.alarm(0)
+            if df is not None and len(df) >= 55:
+                df = df.rename(
+                    columns={
+                        "open": "Open",
+                        "high": "High",
+                        "low": "Low",
+                        "close": "Close",
+                        "volume": "Volume",
+                    }
                 )
-                return {"m15": m15_hist, "h1": h1_hist}
+                print(f"TradingView OK ({len(df)} svíček).", flush=True)
+                return df, "TradingView (FX:NGAS)"
         except Exception as e:
-            print(f"Chyba při čtení {HISTORY_FILE}: {e}", flush=True)
-    else:
-        print(f"Soubor {HISTORY_FILE} zatím neexistuje (první běh nebo prázdná cache).", flush=True)
-    return {"m15": [], "h1": []}
+            signal.alarm(0)
+            print(f"TradingView selhal/vypršel limit: {e}", flush=True)
+
+    print(f"Přepínám na záložní Yahoo Finance NG=F ({yf_interval}, {yf_period})...", flush=True)
+    df = yf.download("NG=F", period=yf_period, interval=yf_interval, progress=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df, "Yahoo Finance (NG=F – záloha)"
 
 
-def save_history(history: dict, m15: dict, h1: dict, ai_result: dict):
-    now_str = datetime.now(ZoneInfo("Europe/Prague")).strftime("%d.%m. %H:%M")
+def detect_pattern(last, prev) -> str:
+    body = abs(last["Close"] - last["Open"])
+    candle_range = max(last["High"] - last["Low"], 1e-6)
+    upper_wick = last["High"] - max(last["Close"], last["Open"])
+    lower_wick = min(last["Close"], last["Open"]) - last["Low"]
 
-    for key, tf_data in (("m15", m15), ("h1", h1)):
-        if tf_data.get("error") or not tf_data.get("chart_candles"):
+    prev_bull = prev["Close"] > prev["Open"]
+    curr_bull = last["Close"] > last["Open"]
+
+    if curr_bull and not prev_bull and last["Close"] > prev["Open"] and last["Open"] < prev["Close"]:
+        return "Býčí Engulfing (silný obrat nahoru)"
+    if not curr_bull and prev_bull and last["Close"] < prev["Open"] and last["Open"] > prev["Close"]:
+        return "Medvědí Engulfing (silný obrat dolů)"
+    if lower_wick > body * 2 and upper_wick < body:
+        return "Býčí Pin Bar / Kladivo (odmítnutí nižších cen)"
+    if upper_wick > body * 2 and lower_wick < body:
+        return "Medvědí Pin Bar (odmítnutí vyšších cen)"
+    if body / candle_range < 0.15:
+        return "Doji (nerozhodnost trhu)"
+    return "Standardní býčí svíčka" if curr_bull else "Standardní medvědí svíčka"
+
+
+def _rsi_zone(rsi_val: float) -> str:
+    if rsi_val >= 65:
+        return "vysoké RSI (>=65)"
+    if rsi_val <= 35:
+        return "nízké RSI (<=35)"
+    return "střední RSI (35–65)"
+
+
+def backtest_current_pattern(closed_df: pd.DataFrame, horizon: int = 10) -> dict | None:
+    """Provede zpětný test aktuální svíčkové formace na historických svíčkách (výsledek po 10 svíčkách)."""
+    if len(closed_df) < 70:
+        return None
+
+    rows = closed_df[["Open", "High", "Low", "Close", "EMA20", "RSI"]].to_dict("records")
+    curr = rows[-1]
+    prev = rows[-2]
+
+    target_pattern = detect_pattern(curr, prev)
+    target_above_ema = curr["Close"] > curr["EMA20"]
+    target_rsi_zone = _rsi_zone(float(curr["RSI"]))
+    ema_label = "nad EMA20" if target_above_ema else "pod EMA20"
+
+    end_idx = len(rows) - horizon - 1
+    if end_idx <= 51:
+        return None
+
+    exact_matches = []
+    ema_matches = []
+    pattern_matches = []
+
+    for i in range(51, end_idx):
+        row_i = rows[i]
+        row_prev = rows[i - 1]
+        if detect_pattern(row_i, row_prev) != target_pattern:
             continue
-        ai = ai_result.get(key) or {}
-        forecast = ai.get("forecast") or []
-        if not forecast:
-            continue
 
-        last_candle = tf_data["chart_candles"][-1]
-        anchor_ts = last_candle["time"]
-        anchor_price = last_candle["close"]
-        step = tf_data["step_seconds"]
+        entry_close = float(row_i["Close"])
+        future = rows[i + 1 : i + 1 + horizon]
+        exit_close = float(future[-1]["Close"])
+        exit_5 = float(future[min(4, len(future) - 1)]["Close"])
+        max_high = max(float(f["High"]) for f in future)
+        min_low = min(float(f["Low"]) for f in future)
 
-        points = [{"time": anchor_ts, "value": anchor_price}]
-        for idx, val in enumerate(forecast, start=1):
-            points.append({"time": anchor_ts + step * idx, "value": val})
-
-        entry = {
-            "saved_at": now_str,
-            "candle_time": anchor_ts,
-            "candle_label": tf_data["candle_time"],
-            "anchor_price": anchor_price,
-            "direction": ai.get("direction", "NEUTRAL"),
-            "target": ai.get("target"),
-            "invalidation": ai.get("invalidation"),
-            "points": points,
+        outcome = {
+            "move_10": exit_close - entry_close,
+            "move_5": exit_5 - entry_close,
+            "max_up": max_high - entry_close,
+            "max_down": min_low - entry_close,
         }
 
-        items = [x for x in history.get(key, []) if x.get("candle_time") != anchor_ts]
-        items.append(entry)
-        items.sort(key=lambda x: x.get("candle_time", 0))
-        history[key] = items[-30:]
+        pattern_matches.append(outcome)
+        if (row_i["Close"] > row_i["EMA20"]) == target_above_ema:
+            ema_matches.append(outcome)
+            if _rsi_zone(float(row_i["RSI"])) == target_rsi_zone:
+                exact_matches.append(outcome)
 
-    try:
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(history, f, ensure_ascii=False, indent=2)
-        print(
-            f"Historie predikcí uložena do {HISTORY_FILE} "
-            f"(15M={len(history.get('m15', []))}, 1H={len(history.get('h1', []))}).",
-            flush=True,
-        )
-    except Exception as e:
-        print(f"Chyba při ukládání {HISTORY_FILE}: {e}", flush=True)
-
-
-def evaluate_past_prediction(history_items: list, tf_data: dict) -> dict | None:
-    """Najde vhodný minulý odhad a porovná ho se skutečným vývojem svíček."""
-    if tf_data.get("error") or not tf_data.get("all_closed_candles") or not history_items:
-        return None
-
-    all_candles = tf_data["all_closed_candles"]
-    visible_start_ts = tf_data["chart_candles"][0]["time"]
-    current_last_ts = all_candles[-1]["time"]
-    step = tf_data["step_seconds"]
-
-    candidates = [
-        p for p in history_items
-        if visible_start_ts <= p.get("candle_time", 0) < current_last_ts and p.get("points")
-    ]
-    if not candidates:
-        return None
-
-    ideal = [
-        p for p in candidates
-        if 4 <= round((current_last_ts - p["candle_time"]) / step) <= 10
-    ]
-    chosen = ideal[-1] if ideal else candidates[-1]
-
-    anchor_ts = chosen["candle_time"]
-    anchor_price = float(chosen["anchor_price"])
-    direction = chosen.get("direction", "NEUTRAL")
-    target = chosen.get("target")
-    invalidation = chosen.get("invalidation")
-
-    candle_by_ts = {c["time"]: c for c in all_candles}
-    subsequent = [c for c in all_candles if c["time"] > anchor_ts][:10]
-    if not subsequent:
-        return None
-
-    errors = []
-    matched_count = 0
-    for pt in chosen["points"][1:]:
-        actual_c = candle_by_ts.get(pt["time"])
-        if actual_c:
-            errors.append(abs(actual_c["close"] - float(pt["value"])))
-            matched_count += 1
-
-    last_actual = subsequent[-1]
-    actual_move = last_actual["close"] - anchor_price
-    mae = (sum(errors) / len(errors)) if errors else None
-
-    tp_hit = False
-    sl_hit = False
-    for c in subsequent:
-        if direction == "UP":
-            if target is not None and c["high"] >= target:
-                tp_hit = True
-            if invalidation is not None and c["low"] <= invalidation:
-                sl_hit = True
-        elif direction == "DOWN":
-            if target is not None and c["low"] <= target:
-                tp_hit = True
-            if invalidation is not None and c["high"] >= invalidation:
-                sl_hit = True
-
-    if sl_hit and not tp_hit:
-        verdict = "CHYBA (zasažen Stop Loss)"
-        ok = False
-    elif tp_hit and not sl_hit:
-        verdict = "ÚSPĚCH (dosažen Cíl / TP)"
-        ok = True
-    elif direction == "UP":
-        ok = actual_move > 0
-        verdict = "ÚSPĚCH (směr nahoru vyšel)" if ok else "CHYBA (trh šel dolů proti odhadu UP)"
-    elif direction == "DOWN":
-        ok = actual_move < 0
-        verdict = "ÚSPĚCH (směr dolů vyšel)" if ok else "CHYBA (trh šel nahoru proti odhadu DOWN)"
+    if len(exact_matches) >= 5:
+        selected = exact_matches
+        filter_desc = f"{target_pattern} + {ema_label} + {target_rsi_zone}"
+    elif len(ema_matches) >= 5:
+        selected = ema_matches
+        filter_desc = f"{target_pattern} + {ema_label}"
+    elif len(pattern_matches) >= 3:
+        selected = pattern_matches
+        filter_desc = f"{target_pattern} (všechny pozice vůči EMA)"
     else:
-        ok = abs(actual_move) <= anchor_price * 0.008
-        verdict = "ÚSPĚCH (trh zůstal v konsolidaci)" if ok else "CHYBA (trh se výrazně pohnul z pásma)"
+        return {
+            "count": len(pattern_matches),
+            "filter_desc": target_pattern,
+            "summary_short": f"Málo historických výskytů ({len(pattern_matches)}×) pro spolehlivou statistiku.",
+            "prompt_summary": (
+                f"Aktuální formace '{target_pattern}' se v dostupné historii ({len(rows)} svíček) "
+                f"vyskytla pouze {len(pattern_matches)}× – nedostatečný vzorek pro zpětný test."
+            ),
+        }
 
-    pred_end = float(chosen["points"][min(len(subsequent), len(chosen["points"]) - 1)]["value"])
-    mae_str = f"{mae:.4f}" if mae is not None else "n/a"
+    count = len(selected)
+    up_count = sum(1 for x in selected if x["move_10"] > 0)
+    down_count = sum(1 for x in selected if x["move_10"] < 0)
+    up_pct = (up_count / count) * 100
+    down_pct = (down_count / count) * 100
 
-    prompt_summary = (
-        f"Odhad ze svíčky {chosen.get('candle_label', '?')} (cena {anchor_price:.3f}): "
-        f"AI predikovala {direction} (TP: {target}, SL: {invalidation}, odhadovaná cena po {len(subsequent)} svíčkách: {pred_end:.3f}). "
-        f"Skutečná cena: {last_actual['close']:.3f} (změna {actual_move:+.3f}), průměrná odchylka: {mae_str}. "
-        f"Vyhodnocení: {verdict}."
+    avg_move_10 = sum(x["move_10"] for x in selected) / count
+    avg_move_5 = sum(x["move_5"] for x in selected) / count
+    avg_max_up = sum(x["max_up"] for x in selected) / count
+    avg_max_down = sum(x["max_down"] for x in selected) / count
+
+    summary_short = (
+        f"Vzorek {count}× ({filter_desc}): "
+        f"Nahoru {up_count}× ({up_pct:.0f}%) / Dolů {down_count}× ({down_pct:.0f}%) | "
+        f"Prům. po 10 svíčkách: {avg_move_10:+.3f} | "
+        f"Max rozptyl: +{avg_max_up:.3f} / {avg_max_down:.3f}"
     )
 
-    clean_points = []
-    last_t = -1
-    for pt in chosen["points"]:
-        t = int(pt["time"])
-        if t > last_t:
-            clean_points.append({"time": t, "value": round(float(pt["value"]), 4)})
-            last_t = t
+    prompt_summary = (
+        f"Zpětný test na {len(rows)} historických svíčkách pro situaci [{filter_desc}]: "
+        f"nalezeno {count} historických výskytů. "
+        f"Po {horizon} svíčkách cena rostla v {up_count} případech ({up_pct:.0f} %) a klesala v {down_count} případech ({down_pct:.0f} %). "
+        f"Průměrný posun po 5 svíčkách: {avg_move_5:+.3f}, po {horizon} svíčkách: {avg_move_10:+.3f}. "
+        f"Průměrný maximální výkyv během {horizon} svíček: nahoru +{avg_max_up:.3f}, dolů {avg_max_down:.3f}."
+    )
 
     return {
-        "candle_label": chosen.get("candle_label", ""),
-        "direction": direction,
-        "verdict": verdict,
-        "ok": ok,
-        "actual_move": round(actual_move, 4),
-        "candles_elapsed": len(subsequent),
-        "matched_count": matched_count,
-        "mae": round(mae, 4) if mae is not None else None,
-        "points": clean_points,
+        "count": count,
+        "up_count": up_count,
+        "down_count": down_count,
+        "up_pct": round(up_pct, 1),
+        "down_pct": round(down_pct, 1),
+        "avg_move_10": round(avg_move_10, 4),
+        "avg_max_up": round(avg_max_up, 4),
+        "avg_max_down": round(avg_max_down, 4),
+        "filter_desc": filter_desc,
+        "summary_short": summary_short,
         "prompt_summary": prompt_summary,
     }
 
 
-def _format_candles_for_prompt(candles: list) -> str:
-    return "\n".join(
-        f"{c['time']} | O:{c['open']} H:{c['high']} L:{c['low']} C:{c['close']} | RSI:{c['rsi']} ({c['type']})"
-        for c in candles
-    )
+def analyze_timeframe(
+    tv: TvDatafeed | None,
+    tv_interval: Interval,
+    yf_interval: str,
+    yf_period: str,
+    label: str,
+    step_seconds: int,
+) -> dict:
+    df, source = fetch_candles(tv, tv_interval, yf_interval, yf_period)
+    if df is None or df.empty or len(df) < 55:
+        return {
+            "label": label,
+            "error": "Data momentálně nejsou dostupná.",
+            "candles": [],
+            "chart_candles": [],
+            "all_closed_candles": [],
+            "ema20_line": [],
+            "ema50_line": [],
+            "bb_upper_line": [],
+            "bb_lower_line": [],
+            "rsi_line": [],
+            "macd_line": [],
+            "macd_signal_line": [],
+            "macd_hist_line": [],
+            "ta_markers": [],
+            "backtest": None,
+            "step_seconds": step_seconds,
+            "source": source,
+        }
 
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
+    df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
+    df["RSI"] = calculate_rsi(df["Close"], 14)
 
-def build_ai_prompt(
-    m15: dict,
-    h1: dict,
-    eval_m15: dict | None,
-    eval_h1: dict | None,
-    filename: str = "prompt.txt",
-) -> str:
-    """Načte šablonu promptu z externího souboru a doplní tržní data, sebereflexi i zpětný test formací."""
-    now_str = datetime.now(ZoneInfo("Europe/Prague")).strftime("%d.%m.%Y %H:%M CET")
+    bb_mid = df["Close"].rolling(window=20).mean()
+    bb_std = df["Close"].rolling(window=20).std()
+    df["BB_Upper"] = bb_mid + 2 * bb_std
+    df["BB_Lower"] = bb_mid - 2 * bb_std
 
-    reflection_lines = []
-    if eval_m15:
-        reflection_lines.append(f"15M: {eval_m15['prompt_summary']}")
-    if eval_h1:
-        reflection_lines.append(f"1H: {eval_h1['prompt_summary']}")
+    ema12 = df["Close"].ewm(span=12, adjust=False).mean()
+    ema26 = df["Close"].ewm(span=26, adjust=False).mean()
+    df["MACD"] = ema12 - ema26
+    df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    df["MACD_Hist"] = df["MACD"] - df["MACD_Signal"]
 
-    reflection_block = ""
-    if reflection_lines:
-        reflection_block = (
-            "--- AUTOMATICKÁ SEBEREFLEXE (POROVNÁNÍ TVÉHO MINULÉHO ODHADU S REALITOU) ---\n"
-            + "\n".join(reflection_lines)
-            + "\nPouč se z případné chyby (např. falešný průraz, příliš těsný SL, ignorování odporu) a zohledni ji v nové analýze.\n\n"
-        )
+    # Posledních 60 uzavřených svíček pro grafy, 20 pro tabulku a AI (-1 se ještě tvoří)
+    closed_df = df.iloc[:-1]
+    chart_df = closed_df.iloc[-60:]
+    last_20 = closed_df.iloc[-20:]
+    last = closed_df.iloc[-1]
+    prev = closed_df.iloc[-2]
 
-    bt_lines = []
-    if m15.get("backtest"):
-        bt_lines.append(f"15M: {m15['backtest']['prompt_summary']}")
-    if h1.get("backtest"):
-        bt_lines.append(f"1H: {h1['backtest']['prompt_summary']}")
+    backtest = backtest_current_pattern(closed_df, horizon=10)
 
-    backtest_block = ""
-    if bt_lines:
-        backtest_block = (
-            "--- ZPĚTNÝ TEST AKTUÁLNÍCH SVÍČKOVÝCH FORMACÍ NA HISTORII FX:NGAS ---\n"
-            + "\n".join(bt_lines)
-            + "\nZohledni tuto historickou úspěšnost i průměrné maximální výkyvy při volbě směru, TP a SL.\n\n"
-        )
+    price = float(last["Close"])
+    ema20 = float(last["EMA20"])
+    ema50 = float(last["EMA50"])
+    rsi = float(last["RSI"])
+    macd = float(last["MACD"])
+    macd_sig = float(last["MACD_Signal"])
 
-    market_data = f"""Aktuální čas analýzy: {now_str}
+    support = float(closed_df["Low"].iloc[-20:].min())
+    resistance = float(closed_df["High"].iloc[-20:].max())
+    pattern = detect_pattern(last, prev)
 
-{reflection_block}{backtest_block}--- 15M SOUHRN ({m15['source']}) ---
-Cena: {m15['price']} | EMA20: {m15['ema20']} | EMA50: {m15['ema50']} | RSI: {m15['rsi']} | MACD: {m15['macd']}
-Support: {m15['support']} | Rezistence: {m15['resistance']} | Poslední formace: {m15['pattern']}
-Posledních 20 uzavřených 15M svíček (od nejstarší po nejnovější):
-{_format_candles_for_prompt(m15['candles'])}
+    # Bodování směru (-4 až +4)
+    score = 0
+    score += 1 if price > ema20 else -1
+    score += 1 if ema20 > ema50 else -1
+    score += 1 if macd > macd_sig else -1
+    if 55 < rsi < 80:
+        score += 1
+    elif 20 < rsi < 45:
+        score -= 1
 
---- 1H SOUHRN ({h1['source']}) ---
-Cena: {h1['price']} | EMA20: {h1['ema20']} | EMA50: {h1['ema50']} | RSI: {h1['rsi']} | MACD: {h1['macd']}
-Support: {h1['support']} | Rezistence: {h1['resistance']} | Poslední formace: {h1['pattern']}
-Posledních 20 uzavřených 1H svíček (od nejstarší po nejnovější):
-{_format_candles_for_prompt(h1['candles'])}"""
-
-    prompt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
-    if os.path.exists(prompt_path):
-        with open(prompt_path, "r", encoding="utf-8") as f:
-            template = f.read().strip()
-        print(f"Načten prompt ze souboru {filename}.", flush=True)
+    if rsi >= 80:
+        bias = "PŘEKOUPENO – Riziko korekce dolů"
+        color = "#f59e0b"
+        outlook = f"Cena je natažená (RSI {rsi:.1f}). Sleduj rezistenci {resistance:.3f} pro možné odmítnutí."
+        direction = "NEUTRAL"
+    elif rsi <= 20:
+        bias = "PŘEPRODÁNO – Riziko odrazu nahoru"
+        color = "#f59e0b"
+        outlook = f"Cena je přeprodaná (RSI {rsi:.1f}). Sleduj support {support:.3f} pro možný odraz."
+        direction = "NEUTRAL"
+    elif score >= 2:
+        bias = "BÝČÍ (Long) – Pravděpodobné pokračování nahoru"
+        color = "#10b981"
+        outlook = f"Trend drží nad EMA. Nejbližší cíl: {resistance:.3f}, invalidace pod: {ema20:.3f}."
+        direction = "UP"
+    elif score <= -2:
+        bias = "MEDVĚDÍ (Short) – Pravděpodobné pokračování dolů"
+        color = "#ef4444"
+        outlook = f"Prodejci mají převahu pod EMA. Nejbližší cíl: {support:.3f}, invalidace nad: {ema20:.3f}."
+        direction = "DOWN"
     else:
-        print(f"Soubor {filename} nebyl nalezen, používám záložní prompt.", flush=True)
-        template = (
-            'Jsi zkušený intradenní technický analytik NGAS. Vrať výhradně platný JSON '
-            's klíči "commentary", "m15" a "h1" (direction, target, invalidation, confirmation, forecast s 10 hodnotami).\n\n'
-            "[[MARKET_DATA]]"
-        )
+        bias = "NEUTRÁLNÍ / KONSOLIDACE"
+        color = "#94a3b8"
+        outlook = f"Trh jde do strany mezi {support:.3f} a {resistance:.3f}. Čekat na průraz."
+        direction = "NEUTRAL"
 
-    if "[[MARKET_DATA]]" in template:
-        return template.replace("[[MARKET_DATA]]", market_data)
-    return f"{template}\n\n{market_data}"
+    candles = []
+    for idx, row in last_20.iterrows():
+        is_bull = float(row["Close"]) >= float(row["Open"])
+        candles.append({
+            "time": format_prague_time(idx),
+            "open": f"{float(row['Open']):.3f}",
+            "high": f"{float(row['High']):.3f}",
+            "low": f"{float(row['Low']):.3f}",
+            "close": f"{float(row['Close']):.3f}",
+            "rsi": f"{float(row['RSI']):.1f}",
+            "type": "Býčí" if is_bull else "Medvědí",
+            "is_bull": is_bull,
+        })
 
+    all_closed_candles = []
+    seen_all = set()
+    for idx, row in closed_df.iterrows():
+        ts_int = to_chart_timestamp(idx)
+        if ts_int in seen_all:
+            continue
+        seen_all.add(ts_int)
+        all_closed_candles.append({
+            "time": ts_int,
+            "open": round(float(row["Open"]), 4),
+            "high": round(float(row["High"]), 4),
+            "low": round(float(row["Low"]), 4),
+            "close": round(float(row["Close"]), 4),
+        })
 
-def sanitize_ai_levels(raw: dict | None, tf_data: dict) -> dict:
-    """Ověří čísla z AI, aby graf nikdy nedostal neplatné nebo nesmyslné hodnoty."""
-    if tf_data.get("error"):
-        return {"direction": "NEUTRAL", "target": None, "invalidation": None, "confirmation": None, "forecast": []}
+    chart_candles = []
+    ema20_line = []
+    ema50_line = []
+    bb_upper_line = []
+    bb_lower_line = []
+    rsi_line = []
+    macd_line = []
+    macd_signal_line = []
+    macd_hist_line = []
+    ta_markers = []
 
-    price = tf_data["price_num"]
-    low_bound = price * 0.75
-    high_bound = price * 1.25
+    seen_ts = set()
+    prev_row = None
+    for idx, row in chart_df.iterrows():
+        ts_int = to_chart_timestamp(idx)
+        if ts_int in seen_ts:
+            continue
+        seen_ts.add(ts_int)
 
-    def valid_num(val):
-        try:
-            num = float(val)
-            if low_bound <= num <= high_bound:
-                return round(num, 4)
-        except (TypeError, ValueError):
-            pass
-        return None
+        chart_candles.append({
+            "time": ts_int,
+            "open": round(float(row["Open"]), 4),
+            "high": round(float(row["High"]), 4),
+            "low": round(float(row["Low"]), 4),
+            "close": round(float(row["Close"]), 4),
+        })
+        ema20_line.append({"time": ts_int, "value": round(float(row["EMA20"]), 4)})
+        ema50_line.append({"time": ts_int, "value": round(float(row["EMA50"]), 4)})
 
-    raw = raw if isinstance(raw, dict) else {}
-    direction = str(raw.get("direction", tf_data["direction"])).upper()
-    if direction not in {"UP", "DOWN", "NEUTRAL"}:
-        direction = tf_data["direction"]
+        if pd.notna(row["BB_Upper"]) and pd.notna(row["BB_Lower"]):
+            bb_upper_line.append({"time": ts_int, "value": round(float(row["BB_Upper"]), 4)})
+            bb_lower_line.append({"time": ts_int, "value": round(float(row["BB_Lower"]), 4)})
 
-    target = valid_num(raw.get("target"))
-    invalidation = valid_num(raw.get("invalidation"))
-    confirmation = valid_num(raw.get("confirmation"))
+        if pd.notna(row["RSI"]):
+            rsi_line.append({"time": ts_int, "value": round(float(row["RSI"]), 2)})
 
-    raw_forecast = raw.get("forecast", [])
-    forecast = []
-    if isinstance(raw_forecast, list):
-        for item in raw_forecast[:10]:
-            num = valid_num(item)
-            if num is not None:
-                forecast.append(num)
+        if pd.notna(row["MACD"]) and pd.notna(row["MACD_Signal"]):
+            hist_val = round(float(row["MACD_Hist"]), 5)
+            macd_line.append({"time": ts_int, "value": round(float(row["MACD"]), 5)})
+            macd_signal_line.append({"time": ts_int, "value": round(float(row["MACD_Signal"]), 5)})
+            macd_hist_line.append({
+                "time": ts_int,
+                "value": hist_val,
+                "color": "rgba(16, 185, 129, 0.55)" if hist_val >= 0 else "rgba(239, 68, 68, 0.55)",
+            })
 
-    if target is None:
-        target = tf_data["resistance_num"] if direction == "UP" else tf_data["support_num"]
-    if invalidation is None:
-        invalidation = tf_data["support_num"] if direction == "UP" else tf_data["resistance_num"]
+        if prev_row is not None:
+            ema_cross_up = prev_row["EMA20"] <= prev_row["EMA50"] and row["EMA20"] > row["EMA50"]
+            ema_cross_down = prev_row["EMA20"] >= prev_row["EMA50"] and row["EMA20"] < row["EMA50"]
+            pat = detect_pattern(row, prev_row)
+
+            if ema_cross_up:
+                ta_markers.append({
+                    "time": ts_int, "position": "belowBar", "color": "#38bdf8",
+                    "shape": "arrowUp", "text": "EMA ↑",
+                })
+            elif ema_cross_down:
+                ta_markers.append({
+                    "time": ts_int, "position": "aboveBar", "color": "#f59e0b",
+                    "shape": "arrowDown", "text": "EMA ↓",
+                })
+            elif "Býčí Engulfing" in pat:
+                ta_markers.append({
+                    "time": ts_int, "position": "belowBar", "color": "#10b981",
+                    "shape": "arrowUp", "text": "Engulf",
+                })
+            elif "Medvědí Engulfing" in pat:
+                ta_markers.append({
+                    "time": ts_int, "position": "aboveBar", "color": "#ef4444",
+                    "shape": "arrowDown", "text": "Engulf",
+                })
+            elif "Býčí Pin Bar" in pat:
+                ta_markers.append({
+                    "time": ts_int, "position": "belowBar", "color": "#10b981",
+                    "shape": "circle", "text": "Pin ↑",
+                })
+            elif "Medvědí Pin Bar" in pat:
+                ta_markers.append({
+                    "time": ts_int, "position": "aboveBar", "color": "#ef4444",
+                    "shape": "circle", "text": "Pin ↓",
+                })
+
+        prev_row = row
 
     return {
+        "label": label,
+        "source": source,
+        "error": None,
+        "candle_time": format_prague_time(last.name),
+        "price": f"{price:.3f}",
+        "price_num": round(price, 4),
+        "ema20": f"{ema20:.3f}",
+        "ema50": f"{ema50:.3f}",
+        "rsi": f"{rsi:.1f}",
+        "macd": "Býčí 🟢" if macd > macd_sig else "Medvědí 🔴",
+        "support": f"{support:.3f}",
+        "support_num": round(support, 4),
+        "resistance": f"{resistance:.3f}",
+        "resistance_num": round(resistance, 4),
+        "pattern": pattern,
+        "backtest": backtest,
+        "bias": bias,
+        "color": color,
+        "outlook": outlook,
         "direction": direction,
-        "target": target,
-        "invalidation": invalidation,
-        "confirmation": confirmation,
-        "forecast": forecast,
+        "candles": candles,
+        "chart_candles": chart_candles,
+        "all_closed_candles": all_closed_candles,
+        "ema20_line": ema20_line,
+        "ema50_line": ema50_line,
+        "bb_upper_line": bb_upper_line,
+        "bb_lower_line": bb_lower_line,
+        "rsi_line": rsi_line,
+        "macd_line": macd_line,
+        "macd_signal_line": macd_signal_line,
+        "macd_hist_line": macd_hist_line,
+        "ta_markers": ta_markers,
+        "step_seconds": step_seconds,
     }
 
 
-def _extract_json_object(raw_text: str) -> dict:
-    """Bezpečně vytáhne JSON objekt i tehdy, když model přidá text kolem (např. při Google Search)."""
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.DOTALL).strip()
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        cleaned = cleaned[start : end + 1]
-    return json.loads(cleaned)
+def load_all_timeframes() -> tuple[dict, dict]:
+    """Načte a zanalyzuje 15M i 1H timeframe."""
+    try:
+        tv = TvDatafeed()
+    except Exception as e:
+        print(f"Nepodařilo se inicializovat TvDatafeed: {e}", flush=True)
+        tv = None
 
+    m15 = analyze_timeframe(tv, Interval.in_15_minute, "15m", "1mo", "15M Timeframe (Intradenní)", 900)
+    h1 = analyze_timeframe(tv, Interval.in_1_hour, "1h", "3mo", "1H Timeframe (Hlavní směr)", 3600)
 
-def log_ai_prediction(ai_result: dict, raw_commentary: str):
-    """Vypíše novou AI predikci přehledně do logu GitHub Actions."""
-    print(f"=== NOVÁ AI PREDIKCE ({ai_result.get('model_used', '?')}) ===", flush=True)
-    for label, key in (("15M", "m15"), ("1H", "h1")):
-        d = ai_result.get(key, {})
-        print(
-            f"[{label}] Směr: {d.get('direction')} | TP: {d.get('target')} | "
-            f"SL: {d.get('invalidation')} | Potvrzení: {d.get('confirmation')}",
-            flush=True,
-        )
-        print(f"[{label}] Forecast (+10 svíček): {d.get('forecast')}", flush=True)
-    print(f"Komentář: {raw_commentary}", flush=True)
-    print("========================================", flush=True)
+    if m15.get("backtest"):
+        print(f"Zpětný test 15M: {m15['backtest']['summary_short']}", flush=True)
+    if h1.get("backtest"):
+        print(f"Zpětný test 1H: {h1['backtest']['summary_short']}", flush=True)
 
-
-def get_ai_analysis(m15: dict, h1: dict, eval_m15: dict | None, eval_h1: dict | None) -> dict:
-    """Vrátí textový komentář, použitý model i strukturované hladiny a projekci pro graf."""
-    fallback = {
-        "commentary": "",
-        "model_used": "Nedostupný",
-        "m15": sanitize_ai_levels(None, m15),
-        "h1": sanitize_ai_levels(None, h1),
-    }
-
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        fallback["commentary"] = "AI komentář není aktivní – chybí tajný klíč GEMINI_API_KEY v GitHub Secrets."
-        return fallback
-
-    if m15.get("error") or h1.get("error"):
-        fallback["commentary"] = "AI komentář nebyl vygenerován, protože chybí aktuální tržní data."
-        return fallback
-
-    prompt = build_ai_prompt(m15, h1, eval_m15, eval_h1)
-
-    # Kaskáda: 3.8-flash (MEDIUM + Google Search) -> 3.8-flash (LOW, čistý JSON) -> 3.5-flash-lite (záloha)
-    models_to_try = [
-        (
-            "gemini-3.8-flash",
-            "gemini-3.8-flash (MEDIUM + Search)",
-            {"thinkingConfig": {"thinkingLevel": "MEDIUM"}},
-            [{"google_search": {}}],
-        ),
-        (
-            "gemini-3.8-flash",
-            "gemini-3.8-flash (LOW)",
-            {
-                "responseMimeType": "application/json",
-                "thinkingConfig": {"thinkingLevel": "LOW"},
-            },
-            None,
-        ),
-        (
-            "gemini-3.5-flash-lite",
-            "gemini-3.5-flash-lite (záloha)",
-            {"responseMimeType": "application/json"},
-            None,
-        ),
-    ]
-
-    last_error = "Neznámá chyba"
-    for attempt, (model_name, model_label, gen_config, tools) in enumerate(models_to_try, start=1):
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model_name}:generateContent?key={api_key}"
-        )
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": gen_config,
-        }
-        if tools:
-            payload["tools"] = tools
-
-        try:
-            print(f"Pokus {attempt}: Volám {model_label}...", flush=True)
-            resp = requests.post(url, json=payload, timeout=(10, 90))
-            print(f"HTTP status ({model_label}): {resp.status_code}", flush=True)
-
-            if resp.status_code == 200:
-                data = resp.json()
-                candidates = data.get("candidates", [])
-                if candidates:
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    raw_text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-                    parsed = _extract_json_object(raw_text)
-
-                    commentary = str(parsed.get("commentary", "")).strip()
-                    safe_text = html.escape(commentary)
-                    safe_text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe_text)
-                    safe_text = safe_text.replace("\n", "<br>")
-
-                    result = {
-                        "commentary": safe_text or "AI nevrátila textový komentář.",
-                        "model_used": model_label,
-                        "m15": sanitize_ai_levels(parsed.get("m15"), m15),
-                        "h1": sanitize_ai_levels(parsed.get("h1"), h1),
-                    }
-                    log_ai_prediction(result, commentary)
-                    return result
-
-            last_error = f"HTTP {resp.status_code} ({model_label}): {resp.text[:200]}"
-            print(f"Gemini chyba: {last_error}", flush=True)
-        except Exception as e:
-            last_error = f"{model_label}: {e}"
-            print(f"Gemini AI výjimka: {last_error}", flush=True)
-
-        time.sleep(3)
-
-    fallback["commentary"] = f"AI komentář je dočasně nedostupný: {html.escape(last_error)}"
-    return fallback
+    return m15, h1
